@@ -1,0 +1,647 @@
+/// Line-wrapping algorithms (`WrapAlgorithm`):
+/// - `FirstFit`: greedy linear-time wrapping plus a zero-`Word`-allocation ASCII fast path
+///   (`wrap_first_fit_ascii`).
+/// - `OptimalFit(Penalties)`: Knuth-Plass balanced paragraph wrapping solved in **strict O(n) time**
+///   using the Wilber (1988) online totally-monotone column-minima reduction over the classical
+///   SMAWK (Aggarwal-Klawe-Moran-Shor-Wilber 1987) matrix-minima algorithm.
+namespace textwrap
+
+/// Penalty weights governing `WrapAlgorithm.OptimalFit` and `wrap_optimal_fit`.
+///
+/// Defaults match `mgeisler/textwrap::wrap_algorithms::Penalties::new()` for monospace text.
+@derive(Copy, Eq, Show)
+pub struct Penalties {
+    /// Per-line penalty discouraging unnecessary extra lines (default: `1000`).
+    pub nline_penalty: u64
+    /// Per-column cost for lines overflowing the target line width (default: `2500` = `50 * 50`).
+    pub overflow_penalty: u64
+    /// Denominator defining a "short" single-word last line: `width < target / fraction` (default: `4`).
+    pub short_last_line_fraction: u64
+    /// Extra penalty for a single-word short last line (default: `25`).
+    pub short_last_line_penalty: u64
+    /// Extra penalty for a line ending with an inserted hyphen penalty (default: `25`).
+    pub hyphen_penalty: u64
+}
+
+/// Returns default monospace `Penalties` (`1000`, `2500`, `4`, `25`, `25`).
+pub fn Penalties.new() -> Penalties {
+    Penalties {
+        nline_penalty: 1000u64,
+        overflow_penalty: 2500u64,
+        short_last_line_fraction: 4u64,
+        short_last_line_penalty: 25u64,
+        hyphen_penalty: 25u64,
+    }
+}
+
+/// Error raised by `wrap_optimal_fit` when cost computation overflows `f64` (e.g. infinite or
+/// `>= ~1e154` fragment/line widths). Cannot happen for valid `Word` fragments from a `str`.
+@derive(Copy, Eq, Show)
+pub struct OverflowError {}
+
+/// Describes how words are arranged into lines.
+@derive(Copy)
+pub enum WrapAlgorithm {
+    /// Fast greedy O(n) wrapping without look-ahead.
+    FirstFit,
+    /// Knuth-Plass / SMAWK linear-time O(n) optimal-fit wrapping minimizing squared gaps & penalties.
+    OptimalFit(Penalties),
+    /// Custom wrapping algorithm mapping `(words, line_widths)` to `Vec<LineRange>`.
+    Custom(fn([Word], [u64]) -> Vec<LineRange>),
+}
+
+impl std.Eq for WrapAlgorithm {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.FirstFit, .FirstFit) => true,
+            (.OptimalFit(pa), .OptimalFit(pb)) => pa == pb,
+            (_, _) => false,
+        }
+    }
+}
+
+/// Returns the default wrapping algorithm (`WrapAlgorithm.OptimalFit(Penalties.new())`).
+pub fn WrapAlgorithm.new() -> WrapAlgorithm {
+    WrapAlgorithm.OptimalFit(Penalties.new())
+}
+
+/// Returns `WrapAlgorithm.OptimalFit` initialized with default monospace `Penalties`.
+pub fn WrapAlgorithm.new_optimal_fit() -> WrapAlgorithm {
+    WrapAlgorithm.OptimalFit(Penalties.new())
+}
+
+/// Wraps `words` according to `algo` and per-line target widths `line_widths`.
+pub fn WrapAlgorithm.wrap_words(algo: WrapAlgorithm, words: [Word], line_widths: [u64]) -> Vec<LineRange> {
+    match algo {
+        .FirstFit => {
+            let fw: Vec<f64> = Vec.with_capacity<f64>(line_widths.len())
+            for i in 0u64..line_widths.len() {
+                fw.push(line_widths[i].to_f64())
+            }
+            wrap_first_fit<Word>(words, fw.view_of())
+        }
+        .OptimalFit(penalties) => {
+            let fw: Vec<f64> = Vec.with_capacity<f64>(line_widths.len())
+            for i in 0u64..line_widths.len() {
+                fw.push(line_widths[i].to_f64())
+            }
+            // Widths derived from u64 word columns never overflow f64; fall back to FirstFit defensively.
+            try { wrap_optimal_fit<Word>(words, fw.view_of(), penalties)? } catch {
+                OverflowError {} => wrap_first_fit<Word>(words, fw.view_of())
+            }
+        }
+        .Custom(func) => {
+            let raw: Vec<LineRange> = func(words, line_widths)
+            let out: Vec<LineRange> = Vec.with_capacity<LineRange>(raw.len())
+            for i in 0u64..raw.len() {
+                out.push(raw[i])
+            }
+            out
+        }
+    }
+}
+
+/// Greedy O(n) first-fit wrapping over arbitrary `Fragment` items.
+///
+/// The last element of `line_widths` is reused for all subsequent lines (or `0.0` if empty).
+/// Returns zero-copy `LineRange { start, end }` index ranges into `fragments`.
+pub fn wrap_first_fit<T: Fragment>(fragments: [T], line_widths: [f64]) -> Vec<LineRange> {
+    let default_lw: f64 = if line_widths.len() > 0u64 {
+        line_widths[line_widths.len() - 1u64]
+    } else {
+        0.0
+    }
+    let lines: Vec<LineRange> = Vec.new<LineRange>()
+    let start: u64 = 0u64
+    let width: f64 = 0.0
+    let n: u64 = fragments.len()
+
+    for idx in 0u64..n {
+        let lw: f64 = if lines.len() < line_widths.len() {
+            line_widths[lines.len()]
+        } else {
+            default_lw
+        }
+        let f_w: f64 = Fragment.width(fragments[idx])
+        let f_pw: f64 = Fragment.penalty_width(fragments[idx])
+        if width + f_w + f_pw > lw && idx > start {
+            lines.push(LineRange { start, end: idx })
+            start = idx
+            width = 0.0
+        }
+        width += f_w + Fragment.whitespace_width(fragments[idx])
+    }
+    lines.push(LineRange { start, end: n })
+    lines
+}
+
+/// Zero-`Word`-allocation greedy first-fit wrapper for pure printable ASCII lines (`0x20..=0x7E`).
+///
+/// Returns byte ranges `LineRange { start, end }` directly inside `line`, matching the general
+/// `FirstFit` + `AsciiSpace` + `NoHyphenation` pipeline without allocating an intermediate `Vec<Word>`.
+priv fn wrap_first_fit_ascii_with(
+    line: str,
+    initial_width: u64,
+    subsequent_width: u64,
+    break_long_words: bool,
+    preserve_trailing_space: bool,
+    has_initial_indent: bool,
+) -> Vec<LineRange> {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let out: Vec<LineRange> = Vec.new<LineRange>()
+    if n == 0u64 {
+        out.push(LineRange { start: 0u64, end: 0u64 })
+        return out
+    }
+
+    let line_start: u64 = 0u64
+    let line_content_end: u64 = 0u64
+    let line_full_end: u64 = 0u64
+    let line_has_word: bool = false
+    let cur_width: u64 = 0u64
+
+    // Mirror slow-path `broken_words.insert(0, Word::from(""))` when breaking words with initial_indent:
+    // allows the first line to hold only `initial_indent` if the first word exceeds `initial_width`.
+    if break_long_words && has_initial_indent {
+        line_has_word = true
+    }
+
+    let pos: u64 = 0u64
+    while pos < n {
+        // Scan one AsciiSpace word: non-space run followed by trailing space run.
+        let tok_start: u64 = pos
+        while pos < n && b[pos] != 32u8 {
+            pos += 1u64
+        }
+        let tok_word_end: u64 = pos
+        while pos < n && b[pos] == 32u8 {
+            pos += 1u64
+        }
+        let tok_full_end: u64 = pos
+
+        let piece_start: u64 = tok_start
+        let word_bytes: u64 = tok_word_end - tok_start
+        let break_limit: u64 = if subsequent_width > 0u64 { subsequent_width } else { 1u64 }
+
+        if break_long_words && word_bytes > subsequent_width {
+            // Break long word into chunks of `break_limit` bytes, attaching trailing spaces to the last chunk.
+            while piece_start < tok_word_end {
+                let rem: u64 = tok_word_end - piece_start
+                let take: u64 = if rem > break_limit { break_limit } else { rem }
+                let piece_end: u64 = piece_start + take
+                let is_last_piece: bool = piece_end == tok_word_end
+                let ws_len: u64 = if is_last_piece { tok_full_end - tok_word_end } else { 0u64 }
+                let target: u64 = if out.is_empty() { initial_width } else { subsequent_width }
+
+                if cur_width + take > target && line_has_word {
+                    let emit_end: u64 = if preserve_trailing_space { line_full_end } else { line_content_end }
+                    out.push(LineRange { start: line_start, end: emit_end })
+                    line_start = piece_start
+                    cur_width = 0u64
+                }
+                line_content_end = piece_end
+                line_full_end = piece_end + ws_len
+                line_has_word = true
+                cur_width += take + ws_len
+                piece_start = piece_end
+            }
+        } else {
+            let ws_len: u64 = tok_full_end - tok_word_end
+            let target: u64 = if out.is_empty() { initial_width } else { subsequent_width }
+            if cur_width + word_bytes > target && line_has_word {
+                let emit_end: u64 = if preserve_trailing_space { line_full_end } else { line_content_end }
+                out.push(LineRange { start: line_start, end: emit_end })
+                line_start = tok_start
+                cur_width = 0u64
+            }
+            line_content_end = tok_word_end
+            line_full_end = tok_full_end
+            line_has_word = true
+            cur_width += word_bytes + ws_len
+        }
+    }
+
+    let final_end: u64 = if preserve_trailing_space { line_full_end } else { line_content_end }
+    out.push(LineRange { start: line_start, end: final_end })
+    out
+}
+
+/// Convenience zero-`Word`-allocation greedy ASCII wrapper for a single printable ASCII line at `width`.
+pub fn wrap_first_fit_ascii(line: str, width: u64) -> Vec<LineRange> {
+    wrap_first_fit_ascii_with(line, width, width, true, false, false)
+}
+
+// ============================================================================
+// Knuth-Plass Optimal-Fit via Linear-Time O(n) Wilber (1988) + SMAWK (1987)
+// ============================================================================
+
+/// Memoized line-number cache avoiding O(n^2) chain walks inside `wrap_optimal_fit`.
+priv struct LineNumbers {
+    priv nums: Vec<u64>
+}
+
+priv fn LineNumbers.new(cap: u64) -> LineNumbers {
+    let nums: Vec<u64> = Vec.with_capacity<u64>(cap + 1u64)
+    nums.push(0u64)
+    LineNumbers { nums }
+}
+
+/// Returns the 0-based line number for break index `i`, extending the cache lazily from `minima_row`.
+priv fn LineNumbers.get(mut ln: LineNumbers, i: u64, minima_row: [u64]) -> u64 {
+    while ln.nums.len() <= i {
+        let pos: u64 = ln.nums.len()
+        let prev: u64 = minima_row[pos]
+        let prev_ln: u64 = if prev < ln.nums.len() { ln.nums[prev] } else { 0u64 }
+        ln.nums.push(1u64 + prev_ln)
+    }
+    ln.nums[i]
+}
+
+/// Discards tentative cached entries at or past `keep_len` when Wilber revises a tentative entry.
+priv fn LineNumbers.truncate(mut ln: LineNumbers, keep_len: u64) {
+    if ln.nums.len() > keep_len {
+        ln.nums.truncate(keep_len)
+    }
+}
+
+/// Tagged matrix entry distinguishing valid upper-triangle entries (`i < j`) from invalid
+/// lower-triangle entries (`i >= j`). Any valid entry (even `+inf`) is strictly smaller than invalid.
+@derive(Copy)
+priv struct MatrixCell {
+    priv valid: bool
+    priv cost: f64
+}
+
+@inline
+priv fn cell_lt(a: MatrixCell, b: MatrixCell) -> bool {
+    a.valid && (!b.valid || a.cost < b.cost)
+}
+
+/// Computes the Knuth-Plass cost `M[i, j]` of placing `fragments[i..j]` on a single line,
+/// given finalized/tentative prefix `minima_row[0..=i]` and `minima_cost[0..=i]`.
+@inline
+priv fn optimal_fit_cell<T: Fragment>(
+    fragments: [T],
+    prefix_widths: [f64],
+    line_widths: [f64],
+    default_lw: f64,
+    penalties: Penalties,
+    minima_row: [u64],
+    minima_cost: [f64],
+    mut line_numbers: LineNumbers,
+    i: u64,
+    j: u64,
+) -> MatrixCell {
+    if i >= j {
+        return MatrixCell { valid: false, cost: std.f64.INFINITY }
+    }
+    let ln: u64 = line_numbers.get(i, minima_row)
+    let raw_lw: f64 = if ln < line_widths.len() { line_widths[ln] } else { default_lw }
+    let target_width: f64 = if raw_lw > 1.0 { raw_lw } else { 1.0 }
+
+    let last_frag: T = fragments[j - 1u64]
+    let lw: f64 = prefix_widths[j] - prefix_widths[i]
+        - Fragment.whitespace_width(last_frag)
+        + Fragment.penalty_width(last_frag)
+
+    let cost: f64 = minima_cost[i] + penalties.nline_penalty.to_f64()
+
+    if lw > target_width {
+        let overflow: f64 = lw - target_width
+        cost += overflow * penalties.overflow_penalty.to_f64()
+    } else if j < fragments.len() {
+        let gap: f64 = target_width - lw
+        cost += gap * gap
+    } else if i + 1u64 == j && penalties.short_last_line_fraction > 0u64
+        && lw < target_width / penalties.short_last_line_fraction.to_f64()
+    {
+        cost += penalties.short_last_line_penalty.to_f64()
+    }
+
+    if Fragment.penalty_width(last_frag) > 0.0 {
+        cost += penalties.hyphen_penalty.to_f64()
+    }
+
+    MatrixCell { valid: true, cost }
+}
+
+/// Recursive rectangular SMAWK (Aggarwal-Klawe-Moran-Shor-Wilber 1987) finding the minimum row
+/// and cost for every column in `cols` from candidate rows `rows`, writing results into
+/// `out_row[c - col_base]` and `out_cost[c - col_base]`.
+///
+/// Runs in `O(rows.len() + cols.len())` time for totally monotone matrices.
+priv fn smawk_rec<T: Fragment>(
+    rows: [u64],
+    cols: [u64],
+    col_base: u64,
+    fragments: [T],
+    prefix_widths: [f64],
+    line_widths: [f64],
+    default_lw: f64,
+    penalties: Penalties,
+    minima_row: [u64],
+    minima_cost: [f64],
+    mut line_numbers: LineNumbers,
+    mut out_row: Vec<u64>,
+    mut out_cost: Vec<f64>,
+) {
+    let ncols: u64 = cols.len()
+    if ncols == 0u64 || rows.len() == 0u64 {
+        return
+    }
+
+    // Step 1: REDUCE — prune rows that cannot be column minima until stack.len() <= ncols.
+    let stack: Vec<u64> = Vec.with_capacity<u64>(std.num.min<u64>(rows.len(), ncols))
+    for r_idx in 0u64..rows.len() {
+        let r: u64 = rows[r_idx]
+        while !stack.is_empty() {
+            let k: u64 = stack.len() - 1u64
+            let top: u64 = stack[k]
+            let col: u64 = cols[k]
+            let cr: MatrixCell = optimal_fit_cell<T>(
+                fragments, prefix_widths, line_widths, default_lw, penalties,
+                minima_row, minima_cost, mut line_numbers, r, col,
+            )
+            let ct: MatrixCell = optimal_fit_cell<T>(
+                fragments, prefix_widths, line_widths, default_lw, penalties,
+                minima_row, minima_cost, mut line_numbers, top, col,
+            )
+            if cell_lt(cr, ct) {
+                let _ = stack.try_pop()
+            } else {
+                break
+            }
+        }
+        if stack.len() < ncols {
+            stack.push(r)
+        }
+    }
+
+    // Step 2: Base cases (single column or single surviving row).
+    if stack.len() == 1u64 {
+        let best_r: u64 = stack[0u64]
+        for c_idx in 0u64..ncols {
+            let col: u64 = cols[c_idx]
+            let c: MatrixCell = optimal_fit_cell<T>(
+                fragments, prefix_widths, line_widths, default_lw, penalties,
+                minima_row, minima_cost, mut line_numbers, best_r, col,
+            )
+            let slot: u64 = col - col_base
+            out_row[slot] = best_r
+            out_cost[slot] = c.cost
+        }
+        return
+    }
+
+    // Step 3: Recurse on odd-indexed columns (1, 3, 5, ...).
+    let odd_count: u64 = ncols >> 1u64
+    let odd_cols: Vec<u64> = Vec.with_capacity<u64>(odd_count)
+    let oi: u64 = 1u64
+    while oi < ncols {
+        odd_cols.push(cols[oi])
+        oi += 2u64
+    }
+    smawk_rec<T>(
+        stack.view_of(),
+        odd_cols.view_of(),
+        col_base,
+        fragments,
+        prefix_widths,
+        line_widths,
+        default_lw,
+        penalties,
+        minima_row,
+        minima_cost,
+        mut line_numbers,
+        mut out_row,
+        mut out_cost,
+    )
+
+    // Step 4: Interpolate even-indexed columns (0, 2, 4, ...) bounded by adjacent odd minima.
+    let stack_len: u64 = stack.len()
+    let row_pos: u64 = 0u64
+    let ei: u64 = 0u64
+    while ei < ncols {
+        let col: u64 = cols[ei]
+        let stop_row: u64 = if ei + 1u64 < ncols {
+            out_row[cols[ei + 1u64] - col_base]
+        } else {
+            stack[stack_len - 1u64]
+        }
+
+        let best_r: u64 = stack[row_pos]
+        let best_c: MatrixCell = optimal_fit_cell<T>(
+            fragments, prefix_widths, line_widths, default_lw, penalties,
+            minima_row, minima_cost, mut line_numbers, best_r, col,
+        )
+        while stack[row_pos] < stop_row && row_pos + 1u64 < stack_len {
+            row_pos += 1u64
+            let cand_r: u64 = stack[row_pos]
+            let cand_c: MatrixCell = optimal_fit_cell<T>(
+                fragments, prefix_widths, line_widths, default_lw, penalties,
+                minima_row, minima_cost, mut line_numbers, cand_r, col,
+            )
+            if cell_lt(cand_c, best_c) {
+                best_r = cand_r
+                best_c = cand_c
+            }
+        }
+        let slot: u64 = col - col_base
+        out_row[slot] = best_r
+        out_cost[slot] = best_c.cost
+        ei += 2u64
+    }
+}
+
+/// Knuth-Plass optimal-fit paragraph wrapping in **strict linear O(n) time** via Wilber (1988)
+/// online column-minima reduction over SMAWK (1987).
+///
+/// Exact algorithmic parity with `mgeisler/textwrap::wrap_algorithms::wrap_optimal_fit`:
+/// minimizes `nline_penalty`, squared line-end gaps, overflow penalties, short-last-line orphan
+/// penalties, and hyphen penalties across the whole paragraph.
+///
+/// Fails with `OverflowError` if any computed cost becomes non-finite (`+inf` or `NaN`).
+pub fn wrap_optimal_fit<T: Fragment>(
+    fragments: [T],
+    line_widths: [f64],
+    penalties: Penalties,
+) -> Vec<LineRange> fails { OverflowError } {
+    let n: u64 = fragments.len()
+    if n == 0u64 {
+        let empty_out: Vec<LineRange> = Vec.with_capacity<LineRange>(1u64)
+        empty_out.push(LineRange { start: 0u64, end: 0u64 })
+        return empty_out
+    }
+
+    let default_lw: f64 = if line_widths.len() > 0u64 {
+        line_widths[line_widths.len() - 1u64]
+    } else {
+        0.0
+    }
+
+    // Build prefix sums of fragment + whitespace widths.
+    let size: u64 = n + 1u64
+    let prefix_widths: Vec<f64> = Vec.with_capacity<f64>(size)
+    let acc_w: f64 = 0.0
+    prefix_widths.push(acc_w)
+    for i in 0u64..n {
+        acc_w += Fragment.width(fragments[i]) + Fragment.whitespace_width(fragments[i])
+        prefix_widths.push(acc_w)
+    }
+
+    // Online Wilber (1988) column minima over the strictly upper-triangular cost matrix M[i, j].
+    let minima_row: Vec<u64> = Vec.filled<u64>(size, 0u64)
+    let minima_cost: Vec<f64> = Vec.filled<f64>(size, 0.0)
+    let line_numbers: LineNumbers = LineNumbers.new(n)
+
+    let finished: u64 = 0u64
+    let base: u64 = 0u64
+
+    // Reusable scratch vectors across Wilber iterations.
+    let g_rows: Vec<u64> = Vec.new<u64>()
+    let g_cols: Vec<u64> = Vec.new<u64>()
+    let g_out_row: Vec<u64> = Vec.new<u64>()
+    let g_out_cost: Vec<f64> = Vec.new<f64>()
+    let h_rows: Vec<u64> = Vec.new<u64>()
+    let h_cols: Vec<u64> = Vec.new<u64>()
+    let h_out_row: Vec<u64> = Vec.new<u64>()
+    let h_out_cost: Vec<f64> = Vec.new<f64>()
+
+    while finished < n {
+        let block_len: u64 = finished - base + 1u64
+        let p: u64 = if finished + block_len < n { finished + block_len } else { n }
+        let col_start: u64 = finished + 1u64
+        let col_count: u64 = p - finished
+
+        // Step 1: Compute G[j] = min_{base <= i <= finished} M[i, j] for j in (finished+1)..=p.
+        g_rows.clear()
+        for r in base..=finished {
+            g_rows.push(r)
+        }
+        g_cols.clear()
+        g_out_row.clear()
+        g_out_cost.clear()
+        for c in col_start..=p {
+            g_cols.push(c)
+            g_out_row.push(0u64)
+            g_out_cost.push(std.f64.INFINITY)
+        }
+
+        smawk_rec<T>(
+            g_rows.view_of(),
+            g_cols.view_of(),
+            col_start,
+            fragments,
+            prefix_widths.view_of(),
+            line_widths,
+            default_lw,
+            penalties,
+            minima_row.view_of(),
+            minima_cost.view_of(),
+            mut line_numbers,
+            mut g_out_row,
+            mut g_out_cost,
+        )
+
+        // Store tentative G[j] into minima[col_start..=p]. Note minima[col_start] is already final!
+        for k in 0u64..col_count {
+            minima_row[col_start + k] = g_out_row[k]
+            minima_cost[col_start + k] = g_out_cost[k]
+        }
+
+        if col_count == 1u64 {
+            // Only one column (p == finished + 1): G[p] is final immediately.
+            finished = p
+            continue
+        }
+
+        // Step 2: Compute H[j] = min_{col_start <= i < j} M_tentative[i, j] for j in (col_start+1)..=p.
+        let h_col_start: u64 = col_start + 1u64
+        let h_count: u64 = p - col_start
+        h_rows.clear()
+        for r in col_start..p {
+            h_rows.push(r)
+        }
+        h_cols.clear()
+        h_out_row.clear()
+        h_out_cost.clear()
+        for c in h_col_start..=p {
+            h_cols.push(c)
+            h_out_row.push(0u64)
+            h_out_cost.push(std.f64.INFINITY)
+        }
+
+        smawk_rec<T>(
+            h_rows.view_of(),
+            h_cols.view_of(),
+            h_col_start,
+            fragments,
+            prefix_widths.view_of(),
+            line_widths,
+            default_lw,
+            penalties,
+            minima_row.view_of(),
+            minima_cost.view_of(),
+            mut line_numbers,
+            mut h_out_row,
+            mut h_out_cost,
+        )
+
+        // Step 3: Find smallest j0 in h_col_start..=p where H[j0] strictly beats G[j0].
+        let found_better: bool = false
+        let j0: u64 = p
+        let j0_slot: u64 = 0u64
+        for k in 0u64..h_count {
+            let j: u64 = h_col_start + k
+            if h_out_cost[k] < minima_cost[j] {
+                found_better = true
+                j0 = j
+                j0_slot = k
+                break
+            }
+        }
+
+        if found_better {
+            // minima[col_start..j0] = G are final; minima[j0] = H[j0] is final;
+            // every j > j0 has optimal row >= col_start by total monotonicity!
+            minima_row[j0] = h_out_row[j0_slot]
+            minima_cost[j0] = h_out_cost[j0_slot]
+            // Invalidate any tentative cached line numbers at or past j0 before continuing.
+            line_numbers.truncate(j0)
+            base = col_start
+            finished = j0
+        } else {
+            // All G[col_start..=p] are exact final minima!
+            finished = p
+        }
+    }
+
+    // Check for overflow (infinite or NaN costs) across all finalized entries.
+    for i in 0u64..size {
+        let c: f64 = minima_cost[i]
+        if std.f64.is_infinite(c) || std.f64.is_nan(c) {
+            fail OverflowError {}
+        }
+    }
+
+    // Backtrack from `n` to `0` and reverse into forward line order.
+    let rev_lines: Vec<LineRange> = Vec.with_capacity<LineRange>(line_numbers.get(n, minima_row.view_of()))
+    let pos: u64 = n
+    loop {
+        let prev: u64 = minima_row[pos]
+        rev_lines.push(LineRange { start: prev, end: pos })
+        pos = prev
+        if pos == 0u64 {
+            break
+        }
+    }
+
+    let out: Vec<LineRange> = Vec.with_capacity<LineRange>(rev_lines.len())
+    let idx: u64 = rev_lines.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        out.push(rev_lines[idx])
+    }
+    out
+}

@@ -1,0 +1,126 @@
+/// Paragraph unfilling and refilling (`unfill`, `refill`, `refill_with`) with automatic
+/// detection of `width`, `initial_indent`, `subsequent_indent`, and `line_ending`.
+namespace textwrap
+
+/// Returns whether ASCII byte `b` is one of the Markdown / comment prefix characters
+/// recognized by `unfill`: `' '`, `'-'`, `'+'`, `'*'`, `'>'`, `'#'`, `'/'`.
+@inline
+priv fn is_unfill_prefix_byte(b: u8) -> bool {
+    b == 32u8 || b == 45u8 || b == 43u8 || b == 42u8 || b == 62u8 || b == 35u8 || b == 47u8
+}
+
+/// Unpacks a single paragraph of already-wrapped text into `(unfilled_text, inferred_options)`.
+///
+/// Automatically infers:
+/// - `options.width`: maximum display width across lines
+/// - `options.initial_indent`: leading prefix (`' '`, `'-'`, `'+'`, `'*'`, `'>'`, `'#'`, `'/'`) of line 0
+/// - `options.subsequent_indent`: longest common leading prefix across lines `1..`
+/// - `options.line_ending`: detected `LineEnding.LF` / `LineEnding.CRLF` (defaults to `LF` on mixed/none)
+///
+/// Exact parity with `mgeisler/textwrap::unfill`.
+pub fn unfill(text: str) -> (str, Options) {
+    let b: [u8] = text
+    let spans: Vec<WordSpan> = split_rust_lines(text)
+    let options: Options = Options.new(0u64)
+
+    let init_start: u64 = 0u64
+    let init_len: u64 = 0u64
+    let sub_start: u64 = 0u64
+    let sub_len: u64 = 0u64
+
+    for idx in 0u64..spans.len() {
+        let sp: WordSpan = spans[idx]
+        let lw: u64 = display_width_range(text, sp.start, sp.end)
+        if lw > options.width {
+            options.width = lw
+        }
+
+        let p_end: u64 = sp.start
+        while p_end < sp.end && is_unfill_prefix_byte(b[p_end]) {
+            p_end += 1u64
+        }
+        let plen: u64 = p_end - sp.start
+
+        if idx == 0u64 {
+            init_start = sp.start
+            init_len = plen
+        } else if idx == 1u64 {
+            sub_start = sp.start
+            sub_len = plen
+        } else {
+            let common: u64 = std.num.min<u64>(plen, sub_len)
+            let k: u64 = 0u64
+            while k < common && b[sp.start + k] == b[sub_start + k] {
+                k += 1u64
+            }
+            sub_start = sp.start
+            sub_len = k
+        }
+    }
+
+    options.initial_indent = text[init_start..init_start + init_len].clone()
+    options.subsequent_indent = text[sub_start..sub_start + sub_len].clone()
+
+    let unfilled: str = std.text.with_capacity(text.len())
+    let detected: Option<LineEnding> = Option<LineEnding>.None
+    let nel: Vec<NonEmptyLine> = non_empty_lines(text)
+
+    for idx in 0u64..nel.len() {
+        let item: NonEmptyLine = nel[idx]
+        let sp: WordSpan = item.span
+        if idx == 0u64 {
+            let skip: u64 = if init_len <= (sp.end - sp.start) { init_len } else { sp.end - sp.start }
+            unfilled.push(text[sp.start + skip..sp.end])
+        } else {
+            unfilled.push(" ")
+            let skip: u64 = if sub_len <= (sp.end - sp.start) { sub_len } else { sp.end - sp.start }
+            unfilled.push(text[sp.start + skip..sp.end])
+        }
+        match (detected, item.ending) {
+            (.None, .Some(e)) => { detected = Option<LineEnding>.Some(e) }
+            (.Some(.CRLF), .Some(.LF)) => { detected = Option<LineEnding>.Some(LineEnding.LF) }
+            (_, _) => {}
+        }
+    }
+
+    if detected is .Some(le) {
+        let ending_str: str = le.as_str()
+        if text.ends_with(ending_str) {
+            unfilled.push(ending_str)
+        }
+    }
+
+    options.line_ending = detected ?? LineEnding.LF
+    (unfilled, options)
+}
+
+/// Refills an already-wrapped paragraph using `new_options`, preserving the `initial_indent`,
+/// `subsequent_indent`, and presence of a trailing newline deduced by `unfill`.
+pub fn refill_with(filled_text: str, new_options: Options) -> str {
+    let (unfilled_text, orig_opts) = unfill(filled_text)
+    let orig_ending: str = orig_opts.line_ending.as_str()
+    let had_trailing_nl: bool = unfilled_text.ends_with(orig_ending)
+    let body_end: u64 = if had_trailing_nl {
+        unfilled_text.len() - orig_ending.len()
+    } else {
+        unfilled_text.len()
+    }
+    let body: view str = unfilled_text[0u64..body_end]
+
+    let opts: Options = Options {
+        initial_indent: orig_opts.initial_indent,
+        subsequent_indent: orig_opts.subsequent_indent,
+        ..new_options.clone()
+    }
+    let new_ending: str = opts.line_ending.as_str()
+    let out: str = fill_with(body, opts)
+    if had_trailing_nl {
+        out.push(new_ending)
+    }
+    out
+}
+
+/// Refills an already-wrapped paragraph at `new_width` columns using default options.
+pub fn refill(filled_text: str, new_width: u64) -> str {
+    refill_with(filled_text, Options.new(new_width))
+}

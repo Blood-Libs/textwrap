@@ -1,0 +1,153 @@
+/// Indentation helpers (`indent` and `dedent`) with exact parity to `mgeisler/textwrap`
+/// and Python's `textwrap.indent` / `textwrap.dedent`.
+namespace textwrap
+
+/// Returns a zero-copy `view str` of `s` with trailing Unicode whitespace removed.
+priv fn trim_end_whitespace(s: str) -> view str {
+    let b: [u8] = s
+    let end: u64 = b.len()
+    while end > 0u64 {
+        let (cp, prev_start) = decode_prev_utf8_bytes(b, end)
+        if !is_unicode_whitespace(cp) {
+            break
+        }
+        end = prev_start
+    }
+    s[0u64..end]
+}
+
+/// Returns whether `s` contains at least one non-whitespace Unicode scalar.
+priv fn has_non_whitespace(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let (cp, step) = decode_utf8_bytes(b, i, n)
+        if !is_unicode_whitespace(cp) {
+            return true
+        }
+        i += step
+    }
+    false
+}
+
+/// Indents each line of `s` by `prefix`.
+///
+/// For empty or whitespace-only lines, trailing whitespace is stripped from `prefix` so blank
+/// lines never gain trailing spaces (e.g. `indent("a\n\nb\n", "# ") == "# a\n#\n# b\n"` and
+/// `indent("a\n\nb\n", "  ") == "  a\n\n  b\n"`). Preserves both LF and CRLF line endings.
+pub fn indent(s: str, prefix: str) -> str {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return ""
+    }
+    let trimmed_prefix: view str = trim_end_whitespace(prefix)
+    let out: str = std.text.with_capacity(n + n)
+
+    // Exact `split_terminator('\n')` iteration.
+    let start: u64 = 0u64
+    let idx: u64 = 0u64
+    while start < n {
+        let lf: u64 = s.find_from("\n", start) ?? n
+        if idx > 0u64 {
+            out.push("\n")
+        }
+        let line: view str = s[start..lf]
+        if has_non_whitespace(line) {
+            out.push(prefix)
+        } else {
+            out.push(trimmed_prefix)
+        }
+        out.push(line)
+        idx += 1u64
+        if lf == n {
+            break
+        }
+        start = lf + 1u64
+    }
+
+    if s.ends_with("\n") {
+        out.push("\n")
+    }
+    out
+}
+
+/// Removes the longest common leading whitespace prefix from every non-empty line in `s`.
+///
+/// Whitespace-only lines become empty lines, and a missing trailing newline is preserved.
+/// Exact parity with `mgeisler/textwrap::dedent`.
+pub fn dedent(s: str) -> str {
+    let spans: Vec<WordSpan> = split_rust_lines(s)
+    let line_count: u64 = spans.len()
+    if line_count == 0u64 {
+        return ""
+    }
+
+    let b: [u8] = s
+    let pfx_start: u64 = 0u64
+    let pfx_len: u64 = 0u64
+    let first_non_empty: u64 = line_count
+
+    // Pass 1: find the first line containing non-whitespace to initialize `prefix`.
+    for idx in 0u64..line_count {
+        let sp: WordSpan = spans[idx]
+        let ws_end: u64 = sp.end
+        let i: u64 = sp.start
+        while i < sp.end {
+            let (cp, step) = decode_utf8_bytes(b, i, sp.end)
+            if !is_unicode_whitespace(cp) {
+                ws_end = i
+                break
+            }
+            i += step
+        }
+        if ws_end < sp.end {
+            pfx_start = sp.start
+            pfx_len = ws_end - sp.start
+            first_non_empty = idx
+            break
+        }
+    }
+
+    // Pass 2: shorten `prefix` across all subsequent lines.
+    if first_non_empty < line_count && pfx_len > 0u64 {
+        for idx in (first_non_empty + 1u64)..line_count {
+            let sp: WordSpan = spans[idx]
+            let line_len: u64 = sp.end - sp.start
+            let mismatch_rel: u64 = line_len
+            let li: u64 = sp.start
+            let pi: u64 = pfx_start
+            let p_end: u64 = pfx_start + pfx_len
+            while li < sp.end && pi < p_end {
+                let (la, lstep) = decode_utf8_bytes(b, li, sp.end)
+                let (pb, pstep) = decode_utf8_bytes(b, pi, p_end)
+                if la != pb {
+                    mismatch_rel = li - sp.start
+                    break
+                }
+                li += lstep
+                pi += pstep
+            }
+            if mismatch_rel < line_len && mismatch_rel < pfx_len {
+                pfx_len = mismatch_rel
+            }
+        }
+    }
+
+    let prefix: view str = s[pfx_start..pfx_start + pfx_len]
+    let out: str = std.text.with_capacity(s.len())
+    let keep_trailing_nl: bool = s.ends_with("\n")
+
+    // Pass 3: emit each line stripped of `prefix` (whitespace-only lines become empty).
+    for idx in 0u64..line_count {
+        let sp: WordSpan = spans[idx]
+        let line: view str = s[sp.start..sp.end]
+        if line.starts_with(prefix) && has_non_whitespace(line) {
+            out.push(line[pfx_len..line.len()])
+        }
+        if idx + 1u64 < line_count || keep_trailing_nl {
+            out.push("\n")
+        }
+    }
+    out
+}

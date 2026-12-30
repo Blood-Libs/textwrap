@@ -1,0 +1,409 @@
+/// Tests for `wrap_algorithms.blood`: FirstFit, Knuth-Plass / SMAWK OptimalFit,
+/// custom `Fragment` implementations, `OverflowError`, `wrap_first_fit_ascii`, and
+/// differential verification of O(n) SMAWK against an independent O(n^2) DP oracle.
+namespace textwrap
+
+@derive(Copy, Eq, Show)
+priv struct FloatFrag {
+    priv w: f64
+    priv ws: f64
+    priv pen: f64
+}
+
+impl Fragment for FloatFrag {
+    fn width(f: Self) -> f64 { f.w }
+    fn whitespace_width(f: Self) -> f64 { f.ws }
+    fn penalty_width(f: Self) -> f64 { f.pen }
+}
+
+priv struct TaskFrag {
+    priv name: str
+    priv hours: f64
+    priv sweep: f64
+    priv cleanup: f64
+}
+
+impl Fragment for TaskFrag {
+    fn width(f: Self) -> f64 { f.hours }
+    fn whitespace_width(f: Self) -> f64 { f.sweep }
+    fn penalty_width(f: Self) -> f64 { f.cleanup }
+}
+
+priv fn stair_wrap(words: [Word], _line_widths: [u64]) -> Vec<LineRange> {
+    let lines: Vec<LineRange> = Vec.new<LineRange>()
+    let step: u64 = 1u64
+    let start_idx: u64 = 0u64
+    while start_idx + step <= words.len() {
+        lines.push(LineRange { start: start_idx, end: start_idx + step })
+        start_idx += step
+        step += 1u64
+    }
+    lines
+}
+
+priv fn dummy_custom_wrap(words: [Word], _lw: [u64]) -> Vec<LineRange> {
+    [LineRange { start: 0u64, end: words.len() }]
+}
+
+/// Independent brute-force O(n^2) Dynamic Programming oracle for Knuth-Plass optimal-fit wrapping.
+/// Used to verify exact optimality of the O(n) Wilber+SMAWK implementation.
+pub fn wrap_optimal_fit_dp_oracle<T: Fragment>(
+    fragments: [T],
+    line_widths: [f64],
+    penalties: Penalties,
+) -> (Vec<LineRange>, f64) {
+    let n: u64 = fragments.len()
+    if n == 0u64 {
+        return ([LineRange { start: 0u64, end: 0u64 }], 0.0)
+    }
+    let default_lw: f64 = if line_widths.len() > 0u64 {
+        line_widths[line_widths.len() - 1u64]
+    } else {
+        0.0
+    }
+    let prefix: Vec<f64> = Vec.with_capacity<f64>(n + 1u64)
+    let acc: f64 = 0.0
+    prefix.push(acc)
+    for i in 0u64..n {
+        acc += Fragment.width(fragments[i]) + Fragment.whitespace_width(fragments[i])
+        prefix.push(acc)
+    }
+
+    let dp_cost: Vec<f64> = Vec.filled<f64>(n + 1u64, std.f64.INFINITY)
+    let dp_prev: Vec<u64> = Vec.filled<u64>(n + 1u64, 0u64)
+    let dp_line: Vec<u64> = Vec.filled<u64>(n + 1u64, 0u64)
+    dp_cost[0u64] = 0.0
+
+    for j in 1u64..=n {
+        let best_c: f64 = std.f64.INFINITY
+        let best_i: u64 = 0u64
+        for i in 0u64..j {
+            let ln: u64 = dp_line[i]
+            let raw_lw: f64 = if ln < line_widths.len() { line_widths[ln] } else { default_lw }
+            let target: f64 = if raw_lw > 1.0 { raw_lw } else { 1.0 }
+            let last_f: T = fragments[j - 1u64]
+            let lw: f64 = prefix[j] - prefix[i]
+                - Fragment.whitespace_width(last_f)
+                + Fragment.penalty_width(last_f)
+            let cost: f64 = dp_cost[i] + penalties.nline_penalty.to_f64()
+            if lw > target {
+                cost += (lw - target) * penalties.overflow_penalty.to_f64()
+            } else if j < n {
+                let gap: f64 = target - lw
+                cost += gap * gap
+            } else if i + 1u64 == j && penalties.short_last_line_fraction > 0u64
+                && lw < target / penalties.short_last_line_fraction.to_f64()
+            {
+                cost += penalties.short_last_line_penalty.to_f64()
+            }
+            if Fragment.penalty_width(last_f) > 0.0 {
+                cost += penalties.hyphen_penalty.to_f64()
+            }
+            if cost < best_c {
+                best_c = cost
+                best_i = i
+            }
+        }
+        dp_cost[j] = best_c
+        dp_prev[j] = best_i
+        dp_line[j] = dp_line[best_i] + 1u64
+    }
+
+    let rev: Vec<LineRange> = Vec.new<LineRange>()
+    let pos: u64 = n
+    loop {
+        let prev: u64 = dp_prev[pos]
+        rev.push(LineRange { start: prev, end: pos })
+        pos = prev
+        if pos == 0u64 {
+            break
+        }
+    }
+    let out: Vec<LineRange> = Vec.with_capacity<LineRange>(rev.len())
+    let k: u64 = rev.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push(rev[k])
+    }
+    (out, dp_cost[n])
+}
+
+/// Evaluates the exact total Knuth-Plass cost of a given line partitioning `lines`.
+pub fn eval_wrap_cost<T: Fragment>(
+    fragments: [T],
+    lines: [LineRange],
+    line_widths: [f64],
+    penalties: Penalties,
+) -> f64 {
+    let n: u64 = fragments.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let default_lw: f64 = if line_widths.len() > 0u64 {
+        line_widths[line_widths.len() - 1u64]
+    } else {
+        0.0
+    }
+    let total: f64 = 0.0
+    for ln in 0u64..lines.len() {
+        let r: LineRange = lines[ln]
+        let raw_lw: f64 = if ln < line_widths.len() { line_widths[ln] } else { default_lw }
+        let target: f64 = if raw_lw > 1.0 { raw_lw } else { 1.0 }
+        let lw: f64 = 0.0
+        for idx in r.start..r.end {
+            lw += Fragment.width(fragments[idx])
+            if idx + 1u64 < r.end {
+                lw += Fragment.whitespace_width(fragments[idx])
+            } else {
+                lw += Fragment.penalty_width(fragments[idx])
+            }
+        }
+        total += penalties.nline_penalty.to_f64()
+        if lw > target {
+            total += (lw - target) * penalties.overflow_penalty.to_f64()
+        } else if r.end < n {
+            let gap: f64 = target - lw
+            total += gap * gap
+        } else if r.start + 1u64 == r.end && penalties.short_last_line_fraction > 0u64
+            && lw < target / penalties.short_last_line_fraction.to_f64()
+        {
+            total += penalties.short_last_line_penalty.to_f64()
+        }
+        if r.end > r.start && Fragment.penalty_width(fragments[r.end - 1u64]) > 0.0 {
+            total += penalties.hyphen_penalty.to_f64()
+        }
+    }
+    total
+}
+
+priv fn ranges_to_joined(line: str, words: [Word], ranges: [LineRange]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(ranges.len())
+    for i in 0u64..ranges.len() {
+        let r: LineRange = ranges[i]
+        let s: str = ""
+        for j in r.start..r.end {
+            if j > r.start {
+                s.push(" ")
+            }
+            s.push(words[j].word_view(line))
+        }
+        out.push(move s)
+    }
+    out
+}
+
+test "WrapAlgorithm equality and defaults" {
+    assert WrapAlgorithm.FirstFit == WrapAlgorithm.FirstFit
+    assert WrapAlgorithm.new_optimal_fit() == WrapAlgorithm.new_optimal_fit()
+    assert WrapAlgorithm.new() == WrapAlgorithm.new_optimal_fit()
+    assert WrapAlgorithm.FirstFit != WrapAlgorithm.new_optimal_fit()
+    assert WrapAlgorithm.Custom(dummy_custom_wrap) != WrapAlgorithm.Custom(dummy_custom_wrap)
+}
+
+test "FirstFit vs OptimalFit on Hamlet quote and short-line lookahead" {
+    let hamlet: str = "To be, or not to be: that is the question"
+    assert wrap_with(hamlet, Options.new(10u64).with_wrap_algorithm(WrapAlgorithm.FirstFit)) == [
+        "To be, or", "not to be:", "that is", "the", "question",
+    ]
+    assert wrap_with(hamlet, Options.new(10u64).with_wrap_algorithm(WrapAlgorithm.new_optimal_fit())) == [
+        "To be,", "or not to", "be: that", "is the", "question",
+    ]
+
+    let text: str = "These few words will unfortunately not wrap nicely."
+    let words: Vec<Word> = WordSeparator.AsciiSpace.find_words(text)
+    let ff: Vec<LineRange> = wrap_first_fit<Word>(words.view_of(), [15.0])
+    assert ranges_to_joined(text, words.view_of(), ff.view_of()) == [
+        "These few words", "will", "unfortunately", "not wrap", "nicely.",
+    ]
+    let opt: Vec<LineRange> = wrap_optimal_fit<Word>(words.view_of(), [15.0], Penalties.new())?
+    assert ranges_to_joined(text, words.view_of(), opt.view_of()) == [
+        "These few", "words will", "unfortunately", "not wrap", "nicely.",
+    ]
+}
+
+test "Penalties short_last_line_fraction, short_last_line_penalty, and overflow tie-break" {
+    let text: str = "This is a demo of the short last line penalty."
+    assert wrap_with(text, Options.new(37u64).with_wrap_algorithm(WrapAlgorithm.FirstFit)) == [
+        "This is a demo of the short last line", "penalty.",
+    ]
+
+    let p1: Penalties = Penalties.new()
+    assert wrap_with(text, Options.new(37u64).with_wrap_algorithm(WrapAlgorithm.OptimalFit(p1))) == [
+        "This is a demo of the short last", "line penalty.",
+    ]
+
+    let p2: Penalties = Penalties { short_last_line_fraction: 10u64, ..p1 }
+    assert wrap_with(text, Options.new(37u64).with_wrap_algorithm(WrapAlgorithm.OptimalFit(p2))) == [
+        "This is a demo of the short last line", "penalty.",
+    ]
+
+    let p3: Penalties = Penalties { short_last_line_penalty: 0u64, ..p1 }
+    assert wrap_with(text, Options.new(37u64).with_wrap_algorithm(WrapAlgorithm.OptimalFit(p3))) == [
+        "This is a demo of the short last line", "penalty.",
+    ]
+
+    // Overflow tie-break doc test from optimal_fit.rs
+    let frags: [FloatFrag; 2] = [
+        FloatFrag { w: 3.0, ws: 1.0, pen: 0.0 },
+        FloatFrag { w: 50.0, ws: 0.0, pen: 0.0 },
+    ]
+    let pen: Penalties = Penalties.new()
+    assert wrap_optimal_fit<FloatFrag>(frags, [54.0], pen)? == [LineRange { start: 0u64, end: 2u64 }]
+    assert wrap_optimal_fit<FloatFrag>(frags, [53.0], pen)? == [LineRange { start: 0u64, end: 2u64 }]
+    assert wrap_optimal_fit<FloatFrag>(frags, [52.0], pen)? == [
+        LineRange { start: 0u64, end: 1u64 },
+        LineRange { start: 1u64, end: 2u64 },
+    ]
+}
+
+test "wrap_first_fit works on abstract Fragment types and huge f64 widths (wrap_algorithms.rs)" {
+    let tasks: [TaskFrag; 9] = [
+        TaskFrag { name: "Foundation",  hours: 4.0, sweep: 2.0, cleanup: 3.0 },
+        TaskFrag { name: "Framing",     hours: 3.0, sweep: 1.0, cleanup: 2.0 },
+        TaskFrag { name: "Plumbing",    hours: 2.0, sweep: 2.0, cleanup: 2.0 },
+        TaskFrag { name: "Electrical",  hours: 2.0, sweep: 1.0, cleanup: 2.0 },
+        TaskFrag { name: "Insulation",  hours: 2.0, sweep: 1.0, cleanup: 2.0 },
+        TaskFrag { name: "Drywall",     hours: 3.0, sweep: 1.0, cleanup: 2.0 },
+        TaskFrag { name: "Floors",      hours: 3.0, sweep: 1.0, cleanup: 2.0 },
+        TaskFrag { name: "Countertops", hours: 1.0, sweep: 1.0, cleanup: 2.0 },
+        TaskFrag { name: "Bathrooms",   hours: 2.0, sweep: 1.0, cleanup: 2.0 },
+    ]
+    let days8: Vec<LineRange> = wrap_first_fit<TaskFrag>(tasks, [8.0])
+    assert days8 == [
+        LineRange { start: 0u64, end: 1u64 },
+        LineRange { start: 1u64, end: 3u64 },
+        LineRange { start: 3u64, end: 5u64 },
+        LineRange { start: 5u64, end: 6u64 },
+        LineRange { start: 6u64, end: 8u64 },
+        LineRange { start: 8u64, end: 9u64 },
+    ]
+    let days16: Vec<LineRange> = wrap_first_fit<TaskFrag>(tasks, [16.0])
+    assert days16 == [
+        LineRange { start: 0u64, end: 3u64 },
+        LineRange { start: 3u64, end: 7u64 },
+        LineRange { start: 7u64, end: 9u64 },
+    ]
+
+    let big: [FloatFrag; 6] = [
+        FloatFrag { w: 1e307, ws: 1.0, pen: 0.0 },
+        FloatFrag { w: 2e307, ws: 1.0, pen: 0.0 },
+        FloatFrag { w: 3e307, ws: 1.0, pen: 0.0 },
+        FloatFrag { w: 4e307, ws: 1.0, pen: 0.0 },
+        FloatFrag { w: 5e307, ws: 1.0, pen: 0.0 },
+        FloatFrag { w: 6e307, ws: 1.0, pen: 0.0 },
+    ]
+    assert wrap_first_fit<FloatFrag>(big, [15e307]) == [
+        LineRange { start: 0u64, end: 5u64 },
+        LineRange { start: 5u64, end: 6u64 },
+    ]
+}
+
+test "wrap_optimal_fit handles OverflowError and large finite widths (optimal_fit.rs)" {
+    let pen: Penalties = Penalties.new()
+
+    let r_inf: Result<Vec<LineRange>, OverflowError> = try wrap_optimal_fit<FloatFrag>(
+        [FloatFrag { w: std.f64.INFINITY, ws: 1.0, pen: 0.0 }],
+        [0.0],
+        pen,
+    )
+    assert r_inf is .Err(OverflowError {})
+
+    let r_155: Result<Vec<LineRange>, OverflowError> = try wrap_optimal_fit<FloatFrag>(
+        [FloatFrag { w: 0.0, ws: 1.0, pen: 0.0 }, FloatFrag { w: 0.0, ws: 1.0, pen: 0.0 }],
+        [1e155],
+        pen,
+    )
+    assert r_155 is .Err(OverflowError {})
+
+    let r_huge: Result<Vec<LineRange>, OverflowError> = try wrap_optimal_fit<FloatFrag>(
+        [
+            FloatFrag { w: 1e200, ws: 1.0, pen: 0.0 },
+            FloatFrag { w: 1e250, ws: 1.0, pen: 0.0 },
+            FloatFrag { w: 1e300, ws: 1.0, pen: 0.0 },
+        ],
+        [1e300],
+        pen,
+    )
+    assert r_huge is .Err(OverflowError {})
+
+    let ok_large: Vec<LineRange> = wrap_optimal_fit<FloatFrag>(
+        [
+            FloatFrag { w: 1e25, ws: 1.0, pen: 0.0 },
+            FloatFrag { w: 1e50, ws: 1.0, pen: 0.0 },
+            FloatFrag { w: 1e75, ws: 1.0, pen: 0.0 },
+        ],
+        [1e100],
+        pen,
+    )?
+    assert ok_large == [LineRange { start: 0u64, end: 3u64 }]
+}
+
+test "WrapAlgorithm Custom stair algorithm works" {
+    let opts: Options = Options.new(10u64).with_wrap_algorithm(WrapAlgorithm.Custom(stair_wrap))
+    assert wrap_with("First, second, third, fourth, fifth, sixth", opts) == [
+        "First,",
+        "second, third,",
+        "fourth, fifth, sixth",
+    ]
+}
+
+test "SMAWK wrap_optimal_fit matches O(n^2) DP oracle on long prose paragraphs and hanging indents" {
+    let prose: str = "Knuth and Plass showed in 1981 that breaking paragraphs into balanced lines can be modeled as a shortest path problem in a directed acyclic graph where each edge carries a demerit based on line badness, hyphen penalties, and orphan avoidance, and Wilber together with SMAWK solved the concave least-weight subsequence problem in strictly linear time."
+    let words: Vec<Word> = WordSeparator.AsciiSpace.find_words(prose)
+    let pen: Penalties = Penalties.new()
+
+    let widths: [u64; 6] = [12u64, 20u64, 32u64, 45u64, 60u64, 80u64]
+    for i in 0u64..widths.len() {
+        let w: f64 = widths[i].to_f64()
+        let smawk_res: Vec<LineRange> = wrap_optimal_fit<Word>(words.view_of(), [w], pen)?
+        let (_, dp_cost) = wrap_optimal_fit_dp_oracle<Word>(words.view_of(), [w], pen)
+        let smawk_cost: f64 = eval_wrap_cost<Word>(words.view_of(), smawk_res.view_of(), [w], pen)
+        assert smawk_cost == dp_cost
+    }
+
+    // Hanging indent (different width on line 0 vs subsequent lines)
+    let hang_lw: [f64; 2] = [24.0, 30.0]
+    let smawk_h: Vec<LineRange> = wrap_optimal_fit<Word>(words.view_of(), hang_lw, pen)?
+    let (_, dp_h_cost) = wrap_optimal_fit_dp_oracle<Word>(words.view_of(), hang_lw, pen)
+    let smawk_h_cost: f64 = eval_wrap_cost<Word>(words.view_of(), smawk_h.view_of(), hang_lw, pen)
+    assert smawk_h_cost == dp_h_cost
+}
+
+test "wrap_first_fit_ascii fast path matches general FirstFit AsciiSpace pipeline" {
+    let inputs: [str; 8] = [
+        "",
+        "hello",
+        "foo bar baz",
+        "  foo bar baz  ",
+        "Foo   bar     baz",
+        "supercalifragilisticexpialidocious word",
+        "a b c d e f g h i j",
+        "   ",
+    ]
+    let widths: [u64; 5] = [0u64, 1u64, 4u64, 8u64, 15u64]
+    for i in 0u64..inputs.len() {
+        let s: str = inputs[i]
+        for j in 0u64..widths.len() {
+            let w: u64 = widths[j]
+            let fast_ranges: Vec<LineRange> = wrap_first_fit_ascii(s, w)
+            let fast_lines: Vec<str> = Vec.with_capacity<str>(fast_ranges.len())
+            for k in 0u64..fast_ranges.len() {
+                fast_lines.push(s[fast_ranges[k].start..fast_ranges[k].end].clone())
+            }
+            // Compare against explicit slow pipeline (using WordSeparator.AsciiSpace + NoHyphenation + FirstFit)
+            let words: Vec<Word> = find_words_ascii_space(s)
+            let broken: Vec<Word> = break_words(s, words.view_of(), w)
+            let wrapped: Vec<LineRange> = wrap_first_fit<Word>(broken.view_of(), [w.to_f64()])
+            let slow_lines: Vec<str> = Vec.with_capacity<str>(wrapped.len())
+            for k in 0u64..wrapped.len() {
+                let r: LineRange = wrapped[k]
+                if r.start >= r.end {
+                    slow_lines.push("")
+                } else {
+                    slow_lines.push(s[broken[r.start].start..broken[r.end - 1u64].end].clone())
+                }
+            }
+            assert fast_lines == slow_lines
+        }
+    }
+}

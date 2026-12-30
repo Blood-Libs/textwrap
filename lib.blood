@@ -1,0 +1,473 @@
+/// Top-level `textwrap` API: `LineEnding`, `Options` (with fluent builders),
+/// `wrap`, `wrap_with`, `wrap_into`, `fill`, `fill_with`, and `fill_inplace`.
+namespace textwrap
+
+/// Supported line endings (`\n` and `\r\n`), mirroring `mgeisler/textwrap::LineEnding`.
+@derive(Copy, Eq, Show)
+pub enum LineEnding {
+    /// Unix line feed (`"\n"`).
+    LF,
+    /// Windows carriage return + line feed (`"\r\n"`).
+    CRLF,
+}
+
+/// Returns the string representation of `le` (`"\n"` or `"\r\n"`).
+@inline
+pub fn LineEnding.as_str(le: LineEnding) -> str {
+    match le {
+        .LF => "\n",
+        .CRLF => "\r\n",
+    }
+}
+
+/// Configuration options for wrapping and filling text.
+///
+/// Create with `Options.new(width)` and customize via fluent `.with_*` builders or direct field access.
+pub struct Options {
+    /// Target column width at which text will be wrapped.
+    pub width: u64
+    /// Line ending used to split input lines and join filled output lines.
+    pub line_ending: LineEnding
+    /// Indentation prefix prepended to the first output line.
+    pub initial_indent: str
+    /// Indentation prefix prepended to all output lines after the first.
+    pub subsequent_indent: str
+    /// Whether words wider than the line width are forcibly split across lines.
+    pub break_words: bool
+    /// Wrapping algorithm (`FirstFit`, `OptimalFit(Penalties)`, or `Custom`).
+    pub wrap_algorithm: WrapAlgorithm
+    /// Word separator (`AsciiSpace`, `UnicodeBreakProperties`, or `Custom`).
+    pub word_separator: WordSeparator
+    /// Word splitter / hyphenator (`NoHyphenation`, `HyphenSplitter`, `EnUsHyphenation`, `Custom`).
+    pub word_splitter: WordSplitter
+    /// Whether trailing spaces at the end of wrapped lines are preserved instead of trimmed.
+    pub preserve_trailing_space: bool
+}
+
+impl std.Eq for Options {
+    fn eq(a: Self, b: Self) -> bool {
+        a.width == b.width
+            && a.line_ending == b.line_ending
+            && a.initial_indent == b.initial_indent
+            && a.subsequent_indent == b.subsequent_indent
+            && a.break_words == b.break_words
+            && a.wrap_algorithm == b.wrap_algorithm
+            && a.word_separator == b.word_separator
+            && a.word_splitter == b.word_splitter
+            && a.preserve_trailing_space == b.preserve_trailing_space
+    }
+}
+
+/// Creates a new `Options` at `width` with `mgeisler/textwrap` defaults:
+/// `LineEnding.LF`, empty indents, `break_words: true`, `WrapAlgorithm.OptimalFit(Penalties.new())`,
+/// `WordSeparator.UnicodeBreakProperties`, `WordSplitter.HyphenSplitter`, `preserve_trailing_space: false`.
+pub fn Options.new(width: u64) -> Options {
+    Options {
+        width,
+        line_ending: LineEnding.LF,
+        initial_indent: "",
+        subsequent_indent: "",
+        break_words: true,
+        wrap_algorithm: WrapAlgorithm.new(),
+        word_separator: WordSeparator.new(),
+        word_splitter: WordSplitter.HyphenSplitter,
+        preserve_trailing_space: false,
+    }
+}
+
+/// Fluent builder setting `width`.
+pub fn Options.with_width(opts: Options, width: u64) -> Options {
+    Options { width, ..opts.clone() }
+}
+
+/// Fluent builder setting `line_ending`.
+pub fn Options.with_line_ending(opts: Options, line_ending: LineEnding) -> Options {
+    Options { line_ending, ..opts.clone() }
+}
+
+/// Fluent builder setting `initial_indent`.
+pub fn Options.with_initial_indent(opts: Options, initial_indent: str) -> Options {
+    Options { initial_indent: initial_indent.clone(), ..opts.clone() }
+}
+
+/// Fluent builder setting `subsequent_indent`.
+pub fn Options.with_subsequent_indent(opts: Options, subsequent_indent: str) -> Options {
+    Options { subsequent_indent: subsequent_indent.clone(), ..opts.clone() }
+}
+
+/// Fluent builder setting `break_words`.
+pub fn Options.with_break_words(opts: Options, break_words: bool) -> Options {
+    Options { break_words, ..opts.clone() }
+}
+
+/// Fluent builder setting `wrap_algorithm`.
+pub fn Options.with_wrap_algorithm(opts: Options, wrap_algorithm: WrapAlgorithm) -> Options {
+    Options { wrap_algorithm, ..opts.clone() }
+}
+
+/// Fluent builder setting `word_separator`.
+pub fn Options.with_word_separator(opts: Options, word_separator: WordSeparator) -> Options {
+    Options { word_separator, ..opts.clone() }
+}
+
+/// Fluent builder setting `word_splitter`.
+pub fn Options.with_word_splitter(opts: Options, word_splitter: WordSplitter) -> Options {
+    Options { word_splitter, ..opts.clone() }
+}
+
+/// Fluent builder setting `preserve_trailing_space`.
+pub fn Options.with_preserve_trailing_space(opts: Options, preserve_trailing_space: bool) -> Options {
+    Options { preserve_trailing_space, ..opts.clone() }
+}
+
+/// Saturating unsigned subtraction (`max(a - b, 0)`).
+@inline
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+/// Trims trailing ASCII `' '` spaces from `s`, returning a zero-copy `view str`.
+@inline
+priv fn trim_end_ascii_spaces(s: str) -> view str {
+    let b: [u8] = s
+    let end: u64 = b.len()
+    while end > 0u64 && b[end - 1u64] == 32u8 {
+        end -= 1u64
+    }
+    s[0u64..end]
+}
+
+/// Checks whether every byte of `s` is printable ASCII (`0x20..=0x7E`), and optionally contains no `'-'`.
+@inline
+@overflow(wrap)
+priv fn is_printable_ascii(s: str, disallow_hyphen: bool) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let byte: u8 = b[i]
+        if (byte - 0x20u8) >= 95u8 {
+            return false
+        }
+        if disallow_hyphen && byte == 45u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Wraps a single input line (containing no line endings) and appends wrapped lines to `lines`.
+priv fn wrap_single_line(line: view str, options: Options, mut lines: Vec<str>) {
+    let is_first_overall: bool = lines.is_empty()
+    let indent: view str = if is_first_overall {
+        options.initial_indent[0u64..options.initial_indent.len()]
+    } else {
+        options.subsequent_indent[0u64..options.subsequent_indent.len()]
+    }
+
+    let is_custom: bool = (options.wrap_algorithm is .Custom(_))
+        || (options.word_separator is .Custom(_))
+        || (options.word_splitter is .Custom(_))
+
+    // Fast path 1: line shorter than target width with no indentation.
+    if !is_custom && line.len() < options.width && indent.is_empty() {
+        if options.preserve_trailing_space {
+            lines.push(line.to_owned())
+        } else {
+            lines.push(trim_end_ascii_spaces(line).to_owned())
+        }
+        return
+    }
+
+    let initial_width: u64 = sat_sub(options.width, display_width(options.initial_indent))
+    let subsequent_width: u64 = sat_sub(options.width, display_width(options.subsequent_indent))
+
+    // Fast path 2: FirstFit + AsciiSpace + pure printable ASCII without hyphen splitting.
+    let no_hyphen_work: bool = (options.word_splitter is .NoHyphenation)
+        || (options.word_splitter is .HyphenSplitter)
+    if (options.wrap_algorithm is .FirstFit)
+        && (options.word_separator is .AsciiSpace)
+        && no_hyphen_work
+        && is_printable_ascii(line, options.word_splitter is .HyphenSplitter)
+    {
+        let ranges: Vec<LineRange> = wrap_first_fit_ascii_with(
+            line,
+            if is_first_overall { initial_width } else { subsequent_width },
+            subsequent_width,
+            options.break_words,
+            options.preserve_trailing_space,
+            is_first_overall && !options.initial_indent.is_empty(),
+        )
+        for i in 0u64..ranges.len() {
+            let r: LineRange = ranges[i]
+            let pfx: view str = if lines.is_empty() {
+                options.initial_indent[0u64..options.initial_indent.len()]
+            } else {
+                options.subsequent_indent[0u64..options.subsequent_indent.len()]
+            }
+            if pfx.is_empty() {
+                lines.push(line[r.start..r.end].clone())
+            } else {
+                let s: str = std.text.with_capacity(pfx.len() + (r.end - r.start))
+                s.push(pfx)
+                s.push(line[r.start..r.end])
+                lines.push(move s)
+            }
+        }
+        return
+    }
+
+    wrap_single_line_slow_path(line, options, is_first_overall, initial_width, subsequent_width, mut lines)
+}
+
+/// Full general wrapping pipeline: WordSeparator -> WordSplitter -> break_words -> WrapAlgorithm.
+priv fn wrap_single_line_slow_path(
+    line: view str,
+    options: Options,
+    is_first_overall: bool,
+    initial_width: u64,
+    subsequent_width: u64,
+    mut lines: Vec<str>,
+) {
+    let first_line_width: u64 = if is_first_overall { initial_width } else { subsequent_width }
+    let line_widths: [u64; 2] = [first_line_width, subsequent_width]
+    let words: Vec<Word> = options.word_separator.find_words(line)
+    let split: Vec<Word> = split_words(line, words.view_of(), options.word_splitter)
+
+    let broken: Vec<Word> = if options.break_words {
+        let bw: Vec<Word> = break_words(line, split.view_of(), subsequent_width)
+        if is_first_overall && !options.initial_indent.is_empty() {
+            // Insert an empty zero-width sentinel word at index 0 so the first word can move to
+            // line 2 when `initial_indent` leaves less room than `subsequent_indent`.
+            let prefixed: Vec<Word> = Vec.with_capacity<Word>(bw.len() + 1u64)
+            prefixed.push(Word.empty_at(0u64))
+            for i in 0u64..bw.len() {
+                prefixed.push(bw[i])
+            }
+            prefixed
+        } else {
+            bw
+        }
+    } else {
+        split
+    }
+
+    let wrapped: Vec<LineRange> = options.wrap_algorithm.wrap_words(broken.view_of(), line_widths)
+
+    for i in 0u64..wrapped.len() {
+        let range: LineRange = wrapped[i]
+        if range.start >= range.end {
+            lines.push("")
+            continue
+        }
+        let first_w: Word = broken[range.start]
+        let last_w: Word = broken[range.end - 1u64]
+        let start_byte: u64 = first_w.start
+        let end_byte: u64 = if last_w.penalty_len == 0u64 && options.preserve_trailing_space {
+            last_w.end + last_w.whitespace_len
+        } else {
+            last_w.end
+        }
+        let pfx: view str = if lines.is_empty() {
+            options.initial_indent[0u64..options.initial_indent.len()]
+        } else {
+            options.subsequent_indent[0u64..options.subsequent_indent.len()]
+        }
+
+        if pfx.is_empty() && last_w.penalty_len == 0u64 {
+            lines.push(line[start_byte..end_byte].clone())
+        } else {
+            let cap: u64 = pfx.len() + (end_byte - start_byte) + last_w.penalty_len
+            let out_line: str = std.text.with_capacity(cap)
+            if !pfx.is_empty() {
+                out_line.push(pfx)
+            }
+            out_line.push(line[start_byte..end_byte])
+            if last_w.penalty_len > 0u64 {
+                out_line.push(last_w.penalty_str())
+            }
+            lines.push(move out_line)
+        }
+    }
+}
+
+/// Wraps `text` according to `options`, appending resulting lines directly into caller-owned `lines`.
+pub fn wrap_into(text: str, options: Options, mut lines: Vec<str>) {
+    let sep: str = options.line_ending.as_str()
+    let sep_len: u64 = sep.len()
+    let n: u64 = text.len()
+    let start: u64 = 0u64
+    loop {
+        let hit: u64 = text.find_from(sep, start) ?? n
+        let seg: view str = text[start..hit]
+        wrap_single_line(seg, options, mut lines)
+        if hit == n {
+            break
+        }
+        start = hit + sep_len
+    }
+}
+
+/// Wraps `text` into lines using `options`.
+pub fn wrap_with(text: str, options: Options) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    wrap_into(text, options, mut lines)
+    lines
+}
+
+/// Wraps `text` into lines at `width` columns using default `Options.new(width)`.
+pub fn wrap(text: str, width: u64) -> Vec<str> {
+    wrap_with(text, Options.new(width))
+}
+
+/// Fills `text` with `options`, joining wrapped lines with `options.line_ending`.
+pub fn fill_with(text: str, options: Options) -> str {
+    let is_custom: bool = (options.wrap_algorithm is .Custom(_))
+        || (options.word_separator is .Custom(_))
+        || (options.word_splitter is .Custom(_))
+    if !is_custom
+        && text.len() < options.width
+        && !text.contains("\n")
+        && options.initial_indent.is_empty()
+        && !options.preserve_trailing_space
+    {
+        return trim_end_ascii_spaces(text).to_owned()
+    }
+
+    let lines: Vec<str> = wrap_with(text, options)
+    let sep: str = options.line_ending.as_str()
+    let out: str = std.text.with_capacity(text.len())
+    for i in 0u64..lines.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(lines[i])
+    }
+    out
+}
+
+/// Fills `text` at `width` columns using default `Options.new(width)`.
+pub fn fill(text: str, width: u64) -> str {
+    fill_with(text, Options.new(width))
+}
+
+/// Wraps `text` in-place by replacing selected ASCII `' '` spaces with `'\n'` without changing
+/// the string's byte length, mirroring `mgeisler/textwrap::fill_inplace`.
+///
+/// Uses `AsciiSpace` + `FirstFit` + `NoHyphenation` + `break_words: false` + `LineEnding.LF`.
+pub fn fill_inplace(mut text: str, width: u64) {
+    let n: u64 = text.len()
+    if n == 0u64 {
+        return
+    }
+    let newline_indices: Vec<u64> = Vec.new<u64>()
+    let lw: [f64; 1] = [width.to_f64()]
+
+    let offset: u64 = 0u64
+    loop {
+        let hit: u64 = text.find_from("\n", offset) ?? n
+        let seg: view str = text[offset..hit]
+        let words: Vec<Word> = find_words_ascii_space(seg)
+        let wrapped: Vec<LineRange> = wrap_first_fit<Word>(words.view_of(), lw)
+
+        if wrapped.len() > 1u64 {
+            let line_offset: u64 = offset
+            for i in 0u64..(wrapped.len() - 1u64) {
+                let r: LineRange = wrapped[i]
+                let line_len: u64 = 0u64
+                for j in r.start..r.end {
+                    line_len += words[j].byte_len()
+                }
+                line_offset += line_len
+                if line_offset > 0u64 {
+                    newline_indices.push(line_offset - 1u64)
+                }
+            }
+        }
+
+        if hit == n {
+            break
+        }
+        offset = hit + 1u64
+    }
+
+    if newline_indices.is_empty() {
+        return
+    }
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    buf.push_str(text)
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    for i in 0u64..newline_indices.len() {
+        let idx: u64 = newline_indices[i]
+        raw[idx] = 10u8
+    }
+    // Replacing ASCII 0x20 with ASCII 0x0A always preserves valid UTF-8.
+    let updated: str = std.text.from_utf8(raw) ?? text.clone()
+    text = move updated
+}
+
+/// Splits `s` into line spans matching Rust's `str::lines()` semantics: recognizes `\n` and
+/// `\r\n`, drops a single trailing newline without yielding a final empty line, and yields 0
+/// lines for `""`.
+priv fn split_rust_lines(s: str) -> Vec<WordSpan> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let out: Vec<WordSpan> = Vec.new<WordSpan>()
+    let start: u64 = 0u64
+    while start < n {
+        let lf: u64 = s.find_from("\n", start) ?? n
+        if lf == n {
+            out.push(WordSpan { start, end: n })
+            break
+        }
+        let end: u64 = if lf > start && b[lf - 1u64] == 13u8 { lf - 1u64 } else { lf }
+        out.push(WordSpan { start, end })
+        start = lf + 1u64
+    }
+    out
+}
+
+/// Represents one non-empty line and its optional detected terminator (used by `unfill`).
+@derive(Copy, Eq, Show)
+pub struct NonEmptyLine {
+    /// Byte span of line content excluding `\r\n` or `\n`.
+    pub span: WordSpan
+    /// Line ending following this line, or `.None` if unterminated at EOF.
+    pub ending: Option<LineEnding>
+}
+
+/// Extracts all non-empty lines and their terminators from `s`, mirroring
+/// `mgeisler/textwrap::line_ending::NonEmptyLines`.
+pub fn non_empty_lines(s: str) -> Vec<NonEmptyLine> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let out: Vec<NonEmptyLine> = Vec.new<NonEmptyLine>()
+    let start: u64 = 0u64
+    while start < n {
+        let lf: u64 = s.find_from("\n", start) ?? n
+        if lf == n {
+            out.push(NonEmptyLine {
+                span: WordSpan { start, end: n },
+                ending: Option<LineEnding>.None,
+            })
+            break
+        }
+        let rel_lf: u64 = lf - start
+        if rel_lf == 0u64 || (rel_lf == 1u64 && b[lf - 1u64] == 13u8) {
+            start = lf + 1u64
+            continue
+        }
+        if b[lf - 1u64] == 13u8 {
+            out.push(NonEmptyLine {
+                span: WordSpan { start, end: lf - 1u64 },
+                ending: Option<LineEnding>.Some(LineEnding.CRLF),
+            })
+        } else {
+            out.push(NonEmptyLine {
+                span: WordSpan { start, end: lf },
+                ending: Option<LineEnding>.Some(LineEnding.LF),
+            })
+        }
+        start = lf + 1u64
+    }
+    out
+}

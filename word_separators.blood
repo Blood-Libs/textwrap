@@ -1,0 +1,523 @@
+/// Word separation strategies (`WordSeparator`): fast ASCII space splitting, Unicode UAX #14
+/// essential line breaking (ANSI escape preserving), and custom user separator hooks.
+namespace textwrap
+
+/// Describes where breakable words occur in a single line of text.
+///
+/// Mirrors `mgeisler/textwrap::WordSeparator`:
+/// - `AsciiSpace`: splits on runs of ASCII space (`' '`) characters.
+/// - `UnicodeBreakProperties`: UAX #14 line breaking (spaces, hyphens suppressed for `WordSplitter`,
+///   slashes `/`, CJK ideographs, fullwidth forms, emojis, while honoring NBSP `\u{00A0}`,
+///   NNBSP `\u{202F}`, Word Joiner `\u{2060}`, BOM `\u{FEFF}`, and non-breaking hyphen `\u{2011}`).
+/// - `Custom`: caller-provided zero-copy span extractor `fn(str) -> Vec<WordSpan>`.
+@derive(Copy)
+pub enum WordSeparator {
+    /// Split words on runs of ASCII `' '` spaces.
+    AsciiSpace,
+    /// Split words using Unicode UAX #14 line breaking properties (with ANSI escape preservation).
+    UnicodeBreakProperties,
+    /// Split words using a custom pure function returning byte spans in the line.
+    Custom(fn(str) -> Vec<WordSpan>),
+}
+
+impl std.Eq for WordSeparator {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.AsciiSpace, .AsciiSpace) => true,
+            (.UnicodeBreakProperties, .UnicodeBreakProperties) => true,
+            (_, _) => false,
+        }
+    }
+}
+
+/// Returns the default word separator (`WordSeparator.UnicodeBreakProperties`).
+pub fn WordSeparator.new() -> WordSeparator {
+    WordSeparator.UnicodeBreakProperties
+}
+
+/// Finds all zero-copy `Word` tokens in `line` according to `sep`.
+pub fn WordSeparator.find_words(sep: WordSeparator, line: view str) -> Vec<Word> from {} {
+    match sep {
+        .AsciiSpace => find_words_ascii_space(line),
+        .UnicodeBreakProperties => find_words_unicode_break_properties(line),
+        .Custom(func) => {
+            let spans: Vec<WordSpan> = func(line)
+            let out: Vec<Word> = Vec.with_capacity<Word>(spans.len())
+            for i in 0u64..spans.len() {
+                out.push(Word.from_span(line, spans[i]))
+            }
+            out
+        }
+    }
+}
+
+/// Splits `line` on runs of ASCII `' '` bytes, attaching trailing spaces to each preceding word.
+/// Exact parity with `mgeisler/textwrap::word_separators::find_words_ascii_space`.
+pub fn find_words_ascii_space(line: str) -> Vec<Word> {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let out: Vec<Word> = Vec.new<Word>()
+    if n == 0u64 {
+        return out
+    }
+    let start: u64 = 0u64
+    let in_ws: bool = false
+    for i in 0u64..n {
+        let is_sp: bool = b[i] == 32u8
+        if in_ws && !is_sp {
+            out.push(Word.from_range(line, start, i))
+            start = i
+        }
+        in_ws = is_sp
+    }
+    if start < n {
+        out.push(Word.from_range(line, start, n))
+    }
+    out
+}
+
+// --- UAX #14 Line Breaking Classes ---
+
+priv const LB_BK: u8 = 0u8   // Mandatory Break (VT, FF, NEL, LS, PS)
+priv const LB_CR: u8 = 1u8   // Carriage Return (U+000D)
+priv const LB_LF: u8 = 2u8   // Line Feed (U+000A)
+priv const LB_CM: u8 = 3u8   // Combining Mark / Variation Selector
+priv const LB_ZWJ: u8 = 4u8  // Zero Width Joiner (U+200D)
+priv const LB_ZW: u8 = 5u8   // Zero Width Space (U+200B)
+priv const LB_WJ: u8 = 6u8   // Word Joiner (U+2060, U+FEFF)
+priv const LB_GL: u8 = 7u8   // Non-breaking Glue (NBSP U+00A0, U+2011, U+202F)
+priv const LB_SP: u8 = 8u8   // Space (U+0020)
+priv const LB_BA: u8 = 9u8   // Break After (TAB, SHY, En/Em space, En/Em dash)
+priv const LB_HY: u8 = 10u8  // Hyphen-Minus (U+002D)
+priv const LB_OP: u8 = 11u8  // Open Punctuation ('(', '[', '{', CJK opening brackets)
+priv const LB_CL: u8 = 12u8  // Close Punctuation (']', '}', CJK closing brackets/punct)
+priv const LB_CP: u8 = 13u8  // Close Parenthesis (')')
+priv const LB_EX: u8 = 14u8  // Exclamation / Interrogation ('!', '?', fullwidth)
+priv const LB_IS: u8 = 15u8  // Infix Numeric Separator (',', '.', ':', ';')
+priv const LB_SY: u8 = 16u8  // Symbols Allowing Break After ('/')
+priv const LB_QU: u8 = 17u8  // Quotation ('"', '\'')
+priv const LB_NS: u8 = 18u8  // Nonstarter (small kana, iteration marks)
+priv const LB_PR: u8 = 19u8  // Prefix Numeric ('$', '+', currency)
+priv const LB_PO: u8 = 20u8  // Postfix Numeric ('%', degree)
+priv const LB_NU: u8 = 21u8  // Numeric ('0'..'9')
+priv const LB_AL: u8 = 22u8  // Ordinary Alphabetic / Symbol (default)
+priv const LB_ID: u8 = 23u8  // Ideographic / CJK / Hangul / Fullwidth
+priv const LB_EB: u8 = 24u8  // Emoji Base / Extended Pictographic
+priv const LB_EM: u8 = 25u8  // Emoji Modifier (skin tones U+1F3FB..U+1F3FF)
+priv const LB_RI: u8 = 26u8  // Regional Indicator (U+1F1E6..U+1F1FF)
+priv const LB_IN: u8 = 27u8  // Inseparable (ellipsis U+2026)
+
+/// 128-entry O(1) UAX #14 line-break class LUT for ASCII (`0x00..=0x7F`).
+priv const ASCII_LB_CLASS: [u8; 128] = [
+    // 0x00..0x0F: TAB(9)=BA, LF(10)=LF, VT(11)=BK, FF(12)=BK, CR(13)=CR
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 9u8,  2u8,  0u8,  0u8,  1u8,  22u8, 22u8,
+    // 0x10..0x1F
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    // 0x20..0x2F: ' '=SP, '!'=EX, '"'=QU, '#'=AL, '$'=PR, '%'=PO, '&'=AL, '\''=QU,
+    //             '('=OP, ')'=CP, '*'=AL, '+'=PR, ','=IS, '-'=HY, '.'=IS, '/'=SY
+    8u8,  14u8, 17u8, 22u8, 19u8, 20u8, 22u8, 17u8, 11u8, 13u8, 22u8, 19u8, 15u8, 10u8, 15u8, 16u8,
+    // 0x30..0x3F: '0'..'9'=NU, ':'=IS, ';'=IS, '<'=AL, '='=AL, '>'=AL, '?'=EX
+    21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 21u8, 15u8, 15u8, 22u8, 22u8, 22u8, 14u8,
+    // 0x40..0x4F: '@'..'O'=AL
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    // 0x50..0x5F: 'P'..'Z'=AL, '['=OP, '\\'=PR, ']'=CP, '^'=AL, '_'=AL
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 11u8, 19u8, 13u8, 22u8, 22u8,
+    // 0x60..0x6F: '`'..'o'=AL
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    // 0x70..0x7F: 'p'..'z'=AL, '{'=OP, '|'=BA, '}'=CL, '~'=AL, DEL=CM
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 11u8, 9u8,  12u8, 22u8, 3u8,
+]
+
+/// Classifies a Unicode code point into its essential UAX #14 line-breaking class.
+@inline
+priv fn uax14_class(cp: u32) -> u8 {
+    if cp < 128u32 {
+        return ASCII_LB_CLASS[cp.to_u64()]
+    }
+    // Special format, glue, joiner, and separator code points
+    if cp == 0x0085u32 || cp == 0x2028u32 || cp == 0x2029u32 {
+        return LB_BK
+    }
+    if cp == 0x00A0u32 || cp == 0x034Fu32 || cp == 0x2007u32 || cp == 0x2011u32 || cp == 0x202Fu32 {
+        return LB_GL
+    }
+    if cp == 0x2060u32 || cp == 0xFEFFu32 {
+        return LB_WJ
+    }
+    if cp == 0x200Bu32 {
+        return LB_ZW
+    }
+    if cp == 0x200Du32 {
+        return LB_ZWJ
+    }
+    if cp == 0x00ADu32 || (cp >= 0x2000u32 && cp <= 0x200Au32) || cp == 0x2010u32 || cp == 0x2012u32 || cp == 0x2013u32 || cp == 0x2014u32 || cp == 0x205Fu32 {
+        return LB_BA
+    }
+    if cp == 0x2024u32 || cp == 0x2025u32 || cp == 0x2026u32 {
+        return LB_IN
+    }
+    // Quotes and currency
+    if cp == 0x00ABu32 || cp == 0x00BBu32 || (cp >= 0x2018u32 && cp <= 0x201Fu32) || cp == 0x2039u32 || cp == 0x203Au32 {
+        return LB_QU
+    }
+    if cp == 0x00A3u32 || cp == 0x00A5u32 || cp == 0x20ACu32 || cp == 0x00B1u32 {
+        return LB_PR
+    }
+    if cp == 0x00A2u32 || cp == 0x00B0u32 || cp == 0x2030u32 || cp == 0x2032u32 || cp == 0x2033u32 {
+        return LB_PO
+    }
+    // Combining marks / variation selectors (not ZWJ/WJ/ZW)
+    if in_u32_ranges(cp, ZERO_WIDTH_RANGES) {
+        return LB_CM
+    }
+    // Regional Indicators (flag pairs)
+    if cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32 {
+        return LB_RI
+    }
+    // Emoji skin-tone modifiers
+    if cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32 {
+        return LB_EM
+    }
+    // CJK punctuation: opening, closing, exclamation, nonstarter
+    if cp == 0x3008u32 || cp == 0x300Au32 || cp == 0x300Cu32 || cp == 0x300Eu32 || cp == 0x3010u32
+        || cp == 0x3014u32 || cp == 0x3016u32 || cp == 0x3018u32 || cp == 0x301Au32 || cp == 0x301Du32
+        || cp == 0xFF08u32 || cp == 0xFF3Bu32 || cp == 0xFF5Bu32
+    {
+        return LB_OP
+    }
+    if cp == 0x3001u32 || cp == 0x3002u32 || cp == 0x3009u32 || cp == 0x300Bu32 || cp == 0x300Du32
+        || cp == 0x300Fu32 || cp == 0x3011u32 || cp == 0x3015u32 || cp == 0x3017u32 || cp == 0x3019u32
+        || cp == 0x301Bu32 || cp == 0x301Eu32 || cp == 0x301Fu32 || cp == 0xFF09u32 || cp == 0xFF0Cu32
+        || cp == 0xFF0Eu32 || cp == 0xFF3Du32 || cp == 0xFF5Du32
+    {
+        return LB_CL
+    }
+    if cp == 0xFF01u32 || cp == 0xFF1Fu32 || cp == 0x203Cu32 || cp == 0x2047u32 || cp == 0x2048u32 || cp == 0x2049u32 {
+        return LB_EX
+    }
+    if cp == 0xFF1Au32 || cp == 0xFF1Bu32 || cp == 0x3005u32 || cp == 0x301Cu32 || cp == 0x303Bu32 || cp == 0x30FCu32 {
+        return LB_NS
+    }
+    if cp == 0x3000u32 {
+        return LB_BA
+    }
+    // Emoji / Extended Pictographic blocks
+    if (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x2600u32 && cp <= 0x27BFu32)
+        || (cp >= 0x231Au32 && cp <= 0x23FAu32)
+        || cp == 0x2B1Bu32 || cp == 0x2B1Cu32 || cp == 0x2B50u32 || cp == 0x2B55u32
+    {
+        return LB_EB
+    }
+    // East Asian Ideographic / Hiragana / Katakana / Hangul / Fullwidth
+    if (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || (cp >= 0x2E80u32 && cp <= 0xA4C6u32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFF01u32 && cp <= 0xFF60u32)
+        || (cp >= 0x20000u32 && cp <= 0x3FFFDu32)
+    {
+        return LB_ID
+    }
+    LB_AL
+}
+
+/// Evaluates UAX #14 break decision between the previous logical token (`prev_cls`, preceded by
+/// `had_sp` spaces and `had_zw` zero-width spaces, with `ri_odd` tracking Regional Indicator
+/// parity and `prev_is_zwj` tracking immediate ZWJ) and the next token `cur_cls`.
+/// Also honors `textwrap`'s rule suppressing breaks directly after `'-'` or U+00AD (SHY).
+priv fn uax14_should_break(
+    prev_cp: u32,
+    prev_cls: u8,
+    had_sp: bool,
+    had_zw: bool,
+    prev_is_zwj: bool,
+    prev_nu_before_sym: bool,
+    ri_odd: bool,
+    cur_cls: u8,
+) -> bool {
+    // textwrap override: suppress breaks directly after '-' (U+002D) or SHY (U+00AD)
+    // so WordSplitter remains in full control of hyphen splitting.
+    if !had_sp && (prev_cp == 0x002Du32 || prev_cp == 0x00ADu32) {
+        return false
+    }
+
+    // LB4 / LB5: mandatory break after BK, LF, and CR (except CR x LF)
+    if prev_cls == LB_BK || prev_cls == LB_LF {
+        return true
+    }
+    if prev_cls == LB_CR {
+        return cur_cls != LB_LF
+    }
+
+    // LB6: never break before BK, CR, LF
+    if cur_cls == LB_BK || cur_cls == LB_CR || cur_cls == LB_LF {
+        return false
+    }
+
+    // LB7: never break before SP or ZW
+    if cur_cls == LB_SP || cur_cls == LB_ZW {
+        return false
+    }
+
+    // LB8: break after ZW SP*
+    if had_zw {
+        return true
+    }
+
+    // LB8a: never break directly after ZWJ
+    if prev_is_zwj {
+        return false
+    }
+
+    // LB9: combining marks / ZWJ attach to preceding non-(BK/CR/LF/SP/ZW) base
+    if !had_sp && (cur_cls == LB_CM || cur_cls == LB_ZWJ) && prev_cls != LB_SP && prev_cls != LB_ZW {
+        return false
+    }
+
+    // LB11: never break before or after Word Joiner (WJ)
+    if cur_cls == LB_WJ || (!had_sp && prev_cls == LB_WJ) {
+        return false
+    }
+
+    // LB12: never break directly after GL
+    if !had_sp && prev_cls == LB_GL {
+        return false
+    }
+
+    // LB12a: never break before GL unless after SP, BA, or HY
+    if !had_sp && cur_cls == LB_GL && prev_cls != LB_SP && prev_cls != LB_BA && prev_cls != LB_HY {
+        return false
+    }
+
+    // LB13: never break before CL, CP, EX, IS, SY (including after spaces, matching ICU4X/textwrap)
+    if cur_cls == LB_CL || cur_cls == LB_CP || cur_cls == LB_EX || cur_cls == LB_IS || cur_cls == LB_SY {
+        return false
+    }
+
+    // LB14: never break after OP SP*
+    if prev_cls == LB_OP {
+        return false
+    }
+
+    // LB15: never break after QU SP* before OP
+    if prev_cls == LB_QU && cur_cls == LB_OP {
+        return false
+    }
+
+    // LB16: never break after (CL | CP) SP* before NS
+    if (prev_cls == LB_CL || prev_cls == LB_CP) && cur_cls == LB_NS {
+        return false
+    }
+
+    // LB18: break after spaces
+    if had_sp || prev_cls == LB_SP {
+        return true
+    }
+
+    // LB19: never break before or after quotation marks
+    if prev_cls == LB_QU || cur_cls == LB_QU {
+        return false
+    }
+
+    // LB21: never break before BA, HY, NS
+    if cur_cls == LB_BA || cur_cls == LB_HY || cur_cls == LB_NS {
+        return false
+    }
+
+    // LB22: never break before IN (ellipsis)
+    if cur_cls == LB_IN {
+        return false
+    }
+
+    // LB23: AL x NU and NU x AL
+    if (prev_cls == LB_AL && cur_cls == LB_NU) || (prev_cls == LB_NU && cur_cls == LB_AL) {
+        return false
+    }
+
+    // LB23a: PR x (ID | EB | EM) and (ID | EB | EM) x PO
+    if prev_cls == LB_PR && (cur_cls == LB_ID || cur_cls == LB_EB || cur_cls == LB_EM) {
+        return false
+    }
+    if (prev_cls == LB_ID || prev_cls == LB_EB || prev_cls == LB_EM) && cur_cls == LB_PO {
+        return false
+    }
+
+    // LB24: (PR | PO) x AL and AL x (PR | PO)
+    if (prev_cls == LB_PR || prev_cls == LB_PO) && cur_cls == LB_AL {
+        return false
+    }
+    if prev_cls == LB_AL && (cur_cls == LB_PR || cur_cls == LB_PO) {
+        return false
+    }
+
+    // LB25: keep numeric expressions together (e.g. $10, 100%, 3.14, 1,000, 1/2)
+    if prev_cls == LB_NU && (cur_cls == LB_NU || cur_cls == LB_PO || cur_cls == LB_PR) {
+        return false
+    }
+    if (prev_cls == LB_PR || prev_cls == LB_PO || prev_cls == LB_HY || prev_cls == LB_IS) && cur_cls == LB_NU {
+        return false
+    }
+    if prev_cls == LB_SY && cur_cls == LB_NU && prev_nu_before_sym {
+        return false
+    }
+
+    // LB28: AL x AL
+    if prev_cls == LB_AL && cur_cls == LB_AL {
+        return false
+    }
+
+    // LB29: IS x AL
+    if prev_cls == LB_IS && cur_cls == LB_AL {
+        return false
+    }
+
+    // LB30: (AL | NU) x OP (ASCII/narrow OP) and CP x (AL | NU)
+    if (prev_cls == LB_AL || prev_cls == LB_NU) && cur_cls == LB_OP {
+        return false
+    }
+    if prev_cls == LB_CP && (cur_cls == LB_AL || cur_cls == LB_NU) {
+        return false
+    }
+
+    // LB30a: keep pairs of Regional Indicator symbols together (e.g. flag emojis)
+    if prev_cls == LB_RI && cur_cls == LB_RI && ri_odd {
+        return false
+    }
+
+    // LB30b: keep Emoji Base + Emoji Modifier (skin tone) together
+    if prev_cls == LB_EB && cur_cls == LB_EM {
+        return false
+    }
+
+    // LB31: break everywhere else (after BA, SY, between ID/ID, EB/EB, AL/ID, etc.)
+    true
+}
+
+/// Splits `line` into zero-copy `Word` tokens using UAX #14 line breaking properties while
+/// ignoring ANSI CSI and OSC 8 escape sequences (keeping them attached to the original byte spans).
+@overflow(wrap)
+pub fn find_words_unicode_break_properties(line: str) -> Vec<Word> {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let out: Vec<Word> = Vec.new<Word>()
+    if n == 0u64 {
+        return out
+    }
+
+    let word_start: u64 = 0u64
+    let has_prev: bool = false
+    let prev_cp: u32 = 0u32
+    let prev_cls: u8 = LB_AL
+    let had_sp: bool = false
+    let had_zw: bool = false
+    let prev_is_zwj: bool = false
+    let prev_nu_before_sym: bool = false
+    let ri_odd: bool = false
+
+    let i: u64 = 0u64
+    let pending_ansi_start: u64 = n
+
+    while i < n {
+        if b[i] == 0x1Bu8 {
+            if pending_ansi_start == n {
+                pending_ansi_start = i
+            }
+            i = skip_ansi_bytes(b, i, n)
+            continue
+        }
+
+        let token_orig: u64 = if pending_ansi_start < n { pending_ansi_start } else { i }
+        pending_ansi_start = n
+
+        let (cp, step) = decode_utf8_bytes(b, i, n)
+        let cls: u8 = uax14_class(cp)
+
+        if has_prev {
+            if uax14_should_break(
+                prev_cp,
+                prev_cls,
+                had_sp,
+                had_zw,
+                prev_is_zwj,
+                prev_nu_before_sym,
+                ri_odd,
+                cls,
+            ) {
+                out.push(Word.from_range(line, word_start, token_orig))
+                word_start = token_orig
+                // Reset transient lookback state across the break boundary.
+                had_sp = false
+                had_zw = false
+                prev_is_zwj = false
+                prev_nu_before_sym = false
+                ri_odd = cls == LB_RI
+                prev_cp = cp
+                prev_cls = if cls == LB_CM || cls == LB_ZWJ { LB_AL } else { cls }
+                if cls == LB_ZWJ {
+                    prev_is_zwj = true
+                }
+                if cls == LB_ZW {
+                    had_zw = true
+                }
+                i += step
+                continue
+            }
+        }
+
+        // Advance UAX #14 state without breaking.
+        if !has_prev {
+            has_prev = true
+            prev_cp = cp
+            prev_cls = if cls == LB_CM || cls == LB_ZWJ { LB_AL } else { cls }
+            had_sp = cls == LB_SP
+            had_zw = cls == LB_ZW
+            prev_is_zwj = cls == LB_ZWJ
+            prev_nu_before_sym = false
+            ri_odd = cls == LB_RI
+        } else if cls == LB_SP {
+            had_sp = true
+            prev_is_zwj = false
+            prev_cp = cp
+            if prev_cls == LB_SP {
+                // Keep SP as base when leading spaces accumulate.
+                prev_cls = LB_SP
+            }
+        } else if cls == LB_ZW {
+            had_zw = true
+            had_sp = false
+            prev_is_zwj = false
+            prev_cp = cp
+            prev_cls = LB_ZW
+            ri_odd = false
+        } else if cls == LB_CM && !had_sp && prev_cls != LB_SP && prev_cls != LB_ZW && prev_cls != LB_BK && prev_cls != LB_CR && prev_cls != LB_LF {
+            // LB9: CM inherits base class; does not change prev_cls.
+            prev_is_zwj = false
+            prev_cp = cp
+        } else if cls == LB_ZWJ && !had_sp && prev_cls != LB_SP && prev_cls != LB_ZW && prev_cls != LB_BK && prev_cls != LB_CR && prev_cls != LB_LF {
+            // LB9 + LB8a: ZWJ inherits base class and suppresses break after itself.
+            prev_is_zwj = true
+            prev_cp = cp
+        } else {
+            let was_nu: bool = !had_sp && (prev_cls == LB_NU || (prev_cls == LB_SY && prev_nu_before_sym))
+            prev_nu_before_sym = cls == LB_SY && was_nu
+            if cls == LB_RI && !had_sp && prev_cls == LB_RI {
+                ri_odd = !ri_odd
+            } else {
+                ri_odd = cls == LB_RI
+            }
+            had_sp = false
+            had_zw = false
+            prev_is_zwj = cls == LB_ZWJ
+            prev_cp = cp
+            prev_cls = if cls == LB_CM || cls == LB_ZWJ { LB_AL } else { cls }
+        }
+
+        i += step
+    }
+
+    if word_start < n {
+        out.push(Word.from_range(line, word_start, n))
+    }
+    out
+}

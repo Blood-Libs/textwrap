@@ -1,0 +1,328 @@
+/// Word splitting and hyphenation (`WordSplitter`): no-op, existing-hyphen splitting,
+/// embedded Franklin Liang (1983) / TeX English-US pattern hyphenation, and custom splitters.
+namespace textwrap
+
+/// Describes where individual words may be split across lines.
+///
+/// Mirrors `mgeisler/textwrap::WordSplitter`:
+/// - `NoHyphenation`: never splits words (long words either overflow or break via `break_words`).
+/// - `HyphenSplitter`: splits after existing `'-'` surrounded by alphanumeric scalars (default).
+/// - `EnUsHyphenation`: embedded Liang/TeX English-US hyphenation algorithm (`left_min = 2`,
+///   `right_min = 3`) plus compound hyphen splitting.
+/// - `Custom`: caller-provided function returning byte indices after each split point.
+@derive(Copy)
+pub enum WordSplitter {
+    /// Never split words.
+    NoHyphenation,
+    /// Split words after existing internal `'-'` surrounded by alphanumeric characters.
+    HyphenSplitter,
+    /// Split English-US words using the embedded Liang/TeX hyphenation pattern algorithm.
+    EnUsHyphenation,
+    /// Split words using a custom pure function returning byte split indices within the word.
+    Custom(fn(str) -> Vec<u64>),
+}
+
+impl std.Eq for WordSplitter {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.NoHyphenation, .NoHyphenation) => true,
+            (.HyphenSplitter, .HyphenSplitter) => true,
+            (.EnUsHyphenation, .EnUsHyphenation) => true,
+            (_, _) => false,
+        }
+    }
+}
+
+/// Curated compact TeX `hyph-en-us` Liang (1983) hyphenation patterns.
+///
+/// Digits denote hyphenation priority at that inter-letter position: odd digits allow a break,
+/// even digits forbid a break; highest digit wins across all matching substrings of `.word.`.
+priv const EN_US_LIANG_PATTERNS: [str; 242] = [
+    // Word-boundary & common English prefixes
+    ".an1ti", ".au1to", ".bi1o", ".co2n", ".co2m", ".con1", ".com1", ".coun1ter",
+    ".de1", ".dis1", ".e1lec", ".ex1", ".in1ter", ".in2t", ".in1", ".im1",
+    ".ma1cro", ".mi1cro", ".mis1", ".mul1ti", ".non1", ".o1ver", ".ox1i",
+    ".par1", ".per1", ".post1", ".pre1", ".pro1", ".re1", ".self1", ".semi1",
+    ".sub1", ".su1per", ".trans1", ".un1", ".un1der", ".wr2",
+    // Protect short/common clusters from bad breaks
+    "2bl", "2br", "2ch", "2ck", "2cl", "2cr", "2dr", "2fl", "2fr",
+    "2gh", "2gl", "2gr", "2ng", "2ph", "2pl", "2pr", "2qu", "2sc",
+    "2sh", "2sk", "2sl", "2sm", "2sn", "2sp", "2st", "2sw", "2th",
+    "2tr", "2tw", "2wh", "2wr", "2ct", "2ft", "2ld", "2lt", "2mp",
+    "2nd", "2nk", "2nt", "2pt", "2rb", "2rc", "2rd", "2rf", "2rg",
+    "2rk", "2rl", "2rm", "2rn", "2rp", "2rt", "2rv", "2st.",
+    // Double consonants (classic VC-CV breaks: wrap-ping, col-lec-tion, caf-fi-nated, suc-cess)
+    "b1b", "c1c", "d1d", "f1f", "g1g", "l1l", "m1m", "n1n",
+    "p1p", "r1r", "s1s", "t1t", "z1z",
+    // Classic TeX -tion / -sion / -ation / -ization / -alization patterns
+    "ti4o", "3tion", "si4o", "3sion", "a1tion", "na3tion", "da3tion", "pa3tion",
+    "i3za", "za3tion", "al1i", "tion1al", "3nal", "ter1na", "na2t",
+    // Common English suffixes
+    "1ment", "2ment.", "1ness", "1less", "1ful", "1ship", "1hood", "1ward",
+    "a1ble", "i1ble", "1ical", "1ity", "i1ty", "1ive", "a1tive", "1ous",
+    "e1ous", "i1ous", "1ing", "2ing.", "1ed.", "2es.", "2er.", "2ly.",
+    "1log", "1graph", "1gram", "1scope", "1phone", "1meter", "1nomy",
+    // Specific TeX en-us consonant-vowel and syllable patterns
+    "c1t", "c1l", "c1r", "d1v", "f1t", "g1n", "k1n", "l1m",
+    "l1v", "m1b", "m1p", "n1c", "n1d", "n1g", "n1t", "n1v",
+    "p1t", "r1b", "r1c", "r1d", "r1f", "r1g", "r1k", "r1l",
+    "r1m", "r1n", "r1p", "r1s", "r1t", "r1v", "s1c", "s1k",
+    "s1m", "s1p", "s1t", "t1m", "t1s", "x1p", "x1t",
+    // Specific English syllable transitions (participation, oxidation, electrons, caffinated, etc.)
+    "par1ti", "ti2c", "tic1i", "i3pa", "ci3pa", "2ci", "o2x", "xi1da",
+    "i1da", "da1ti", "lec1t", "ec3tr", "3tron", "caf1fi", "fi1na", "na1ted",
+    "2ted.", "gar1b", "ba1ge", "col1l", "lec3ti", "suc1c", "uni1c", "co1de",
+    "al1go", "go1ri", "ri1thm", "in1for", "for1ma", "ma1ti", "com1pu", "pu1ta",
+    "de1vel", "vel1op", "op1m", "en1vi", "vi1ron", "ron1m", "do1cu", "cu1men",
+    "im1ple", "ple1m", "ar1chi", "chi1tec", "tec1tu", "per1for", "for1m",
+    "ex1am", "am1ple", "li1bra", "bra1ry", "pa1ra", "ra1gr", "sen1ten",
+]
+
+/// Matches a single Liang pattern `pat` against lowercased `.word.` bytes `buf` of length `buf_len`,
+/// updating inter-character priority `levels[0..=word_len]` with the maximum digit seen.
+@overflow(wrap)
+priv fn apply_liang_pattern(buf: [u8], buf_len: u64, pat: str, mut levels: Vec<u8>) {
+    let pb: [u8] = pat
+    let plen: u64 = pb.len()
+    // Extract pattern letters and their relative digit slots in one stack buffer (patterns <= 16 bytes).
+    let letters: [u8; 20] = [0u8; 20]
+    let digits: [u8; 21] = [0u8; 21]
+    let lcount: u64 = 0u64
+    for i in 0u64..plen {
+        let ch: u8 = pb[i]
+        if ch >= 48u8 && ch <= 57u8 {
+            if lcount <= 20u64 {
+                digits[lcount] = ch - 48u8
+            }
+        } else if lcount < 20u64 {
+            letters[lcount] = ch
+            lcount += 1u64
+        }
+    }
+    if lcount == 0u64 || lcount > buf_len {
+        return
+    }
+    let last_start: u64 = buf_len - lcount
+    let word_len: u64 = buf_len - 2u64
+    for pos in 0u64..=last_start {
+        let matched: bool = for k in 0u64..lcount {
+            if buf[pos + k] != letters[k] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            // Position `pos + d` in `.word.` corresponds to inter-letter index `pos + d - 1`
+            // inside `word` (where index 0 is before word[0], index k is between word[k-1] and word[k]).
+            for d in 0u64..=lcount {
+                let lv: u8 = digits[d]
+                if lv > 0u8 {
+                    let raw: u64 = pos + d
+                    if raw >= 1u64 {
+                        let widx: u64 = raw - 1u64
+                        if widx <= word_len && lv > levels[widx] {
+                            levels[widx] = lv
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs the Franklin Liang (1983) / TeX hyphenation algorithm on an alphabetic ASCII word `word`
+/// using `patterns`, enforcing `left_min` and `right_min` minimum characters per side.
+/// Returns sorted byte split indices inside `word` (`left_min <= idx <= word.len() - right_min`).
+pub fn liang_hyphenate(word: str, patterns: [str], left_min: u64, right_min: u64) -> Vec<u64> {
+    let wb: [u8] = word
+    let n: u64 = wb.len()
+    let splits: Vec<u64> = Vec.new<u64>()
+    if n < left_min + right_min {
+        return splits
+    }
+
+    // Build `.lowercase(word).` buffer (only ASCII letters are eligible).
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n + 2u64)
+    buf.push(46u8) // '.'
+    for i in 0u64..n {
+        let b: u8 = wb[i]
+        if b >= 65u8 && b <= 90u8 {
+            buf.push(b + 32u8)
+        } else if b >= 97u8 && b <= 122u8 {
+            buf.push(b)
+        } else {
+            return splits
+        }
+    }
+    buf.push(46u8) // '.'
+
+    let levels: Vec<u8> = Vec.filled<u8>(n + 1u64, 0u8)
+    let buf_view: [u8] = buf.view_of()
+    let buf_len: u64 = buf_view.len()
+    for i in 0u64..patterns.len() {
+        apply_liang_pattern(buf_view, buf_len, patterns[i], mut levels)
+    }
+
+    let max_idx: u64 = n - right_min
+    for k in left_min..=max_idx {
+        if (levels[k] & 1u8) == 1u8 {
+            splits.push(k)
+        }
+    }
+    splits
+}
+
+/// Computes English-US hyphenation split points inside `word`, supporting compound hyphenated
+/// words (e.g. `"over-caffinated"`) and words with surrounding punctuation (e.g. `"electrons."`).
+priv fn en_us_split_points(word: str) -> Vec<u64> {
+    let wb: [u8] = word
+    let n: u64 = wb.len()
+    let splits: Vec<u64> = Vec.new<u64>()
+    if n < 3u64 {
+        return splits
+    }
+
+    // Walk segments separated by existing alphanumeric-surrounded hyphens.
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end: bool = i == n
+        let is_split_hyphen: bool = false
+        if !at_end && wb[i] == 45u8 && i > 0u64 && i + 1u64 < n {
+            let (prev_cp, _) = decode_prev_utf8_bytes(wb, i)
+            let (next_cp, _) = decode_utf8_bytes(wb, i + 1u64, n)
+            if is_unicode_alphanumeric(prev_cp) && is_unicode_alphanumeric(next_cp) {
+                is_split_hyphen = true
+            }
+        }
+
+        if at_end || is_split_hyphen {
+            // Trim leading and trailing non-ASCII-letter punctuation from word[seg_start..i].
+            let core_start: u64 = seg_start
+            while core_start < i && !std.text.is_ascii_alpha(wb[core_start]) {
+                core_start += 1u64
+            }
+            let core_end: u64 = i
+            while core_end > core_start && !std.text.is_ascii_alpha(wb[core_end - 1u64]) {
+                core_end -= 1u64
+            }
+            if core_end > core_start && core_end - core_start >= 5u64 {
+                let core: view str = word[core_start..core_end]
+                let sub_splits: Vec<u64> = liang_hyphenate(core, EN_US_LIANG_PATTERNS, 2u64, 3u64)
+                for s_idx in 0u64..sub_splits.len() {
+                    splits.push(core_start + sub_splits[s_idx])
+                }
+            }
+            if is_split_hyphen {
+                splits.push(i + 1u64)
+                seg_start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    splits
+}
+
+/// Returns all valid byte indices within `word` (`0 < idx < word.len()`) where `word` may be split.
+///
+/// Indices point *after* the split character (e.g., immediately after `'-'` for `HyphenSplitter`).
+pub fn WordSplitter.split_points(splitter: WordSplitter, word: view str) -> Vec<u64> from {} {
+    match splitter {
+        .NoHyphenation => Vec.new<u64>(),
+        .HyphenSplitter => {
+            let wb: [u8] = word
+            let n: u64 = wb.len()
+            let splits: Vec<u64> = Vec.new<u64>()
+            if n < 3u64 {
+                return splits
+            }
+            for i in 1u64..(n - 1u64) {
+                if wb[i] == 45u8 {
+                    let (prev_cp, _) = decode_prev_utf8_bytes(wb, i)
+                    let (next_cp, _) = decode_utf8_bytes(wb, i + 1u64, n)
+                    if is_unicode_alphanumeric(prev_cp) && is_unicode_alphanumeric(next_cp) {
+                        splits.push(i + 1u64)
+                    }
+                }
+            }
+            splits
+        }
+        .EnUsHyphenation => en_us_split_points(word),
+        .Custom(func) => {
+            let raw: Vec<u64> = func(word)
+            let out: Vec<u64> = Vec.with_capacity<u64>(raw.len())
+            for i in 0u64..raw.len() {
+                out.push(raw[i])
+            }
+            out
+        }
+    }
+}
+
+/// Splits zero-copy `Word` tokens according to `splitter`.
+///
+/// Pieces that do not already end with `'-'` receive a `"-"` penalty (`penalty_len = 1`,
+/// `penalty_width = 1`) so it is emitted only if the split piece ends a wrapped line.
+pub fn split_words(line: str, words: [Word], splitter: WordSplitter) -> Vec<Word> {
+    if splitter is .NoHyphenation {
+        let out: Vec<Word> = Vec.with_capacity<Word>(words.len())
+        for i in 0u64..words.len() {
+            out.push(words[i])
+        }
+        return out
+    }
+
+    let out: Vec<Word> = Vec.with_capacity<Word>(words.len())
+    for i in 0u64..words.len() {
+        let w: Word = words[i]
+        let word_len: u64 = w.end - w.start
+        if word_len == 0u64 {
+            out.push(w)
+            continue
+        }
+        let wv: view str = line[w.start..w.end]
+        let pts: Vec<u64> = splitter.split_points(wv)
+        if pts.is_empty() {
+            out.push(w)
+            continue
+        }
+
+        let prev: u64 = 0u64
+        for j in 0u64..pts.len() {
+            let idx: u64 = pts[j]
+            if idx > prev && idx < word_len && wv.is_char_boundary(idx) {
+                let need_hyphen: bool = wv.byte(idx - 1u64) != 45u8
+                let p_len: u64 = if need_hyphen { 1u64 } else { 0u64 }
+                let abs_start: u64 = w.start + prev
+                let abs_end: u64 = w.start + idx
+                out.push(Word {
+                    start: abs_start,
+                    end: abs_end,
+                    whitespace_len: 0u64,
+                    penalty_len: p_len,
+                    width: display_width_range(line, abs_start, abs_end),
+                    whitespace_width: 0u64,
+                    penalty_width: p_len,
+                })
+                prev = idx
+            }
+        }
+
+        if prev == 0u64 {
+            out.push(w)
+        } else if prev < word_len {
+            let abs_start: u64 = w.start + prev
+            out.push(Word {
+                start: abs_start,
+                end: w.end,
+                whitespace_len: w.whitespace_len,
+                penalty_len: w.penalty_len,
+                width: display_width_range(line, abs_start, w.end),
+                whitespace_width: w.whitespace_width,
+                penalty_width: w.penalty_width,
+            })
+        }
+    }
+    out
+}

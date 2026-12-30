@@ -1,0 +1,647 @@
+/// Unicode display width, ANSI CSI/OSC 8 escape skipping, zero-copy `Word` / `WordSpan` /
+/// `LineRange` primitives, `Fragment` trait, and `break_words`.
+///
+/// All width tables are self-contained sorted range arrays (zero external dependencies, `caps: []`).
+/// Printable ASCII (`0x20..=0x7E`) runs through a branch-minimal fast path without UTF-8 decoding.
+namespace textwrap
+
+/// Zero-width Unicode scalar ranges (inclusive `(lo, hi)` pairs packed sequentially as
+/// `[lo0, hi0, lo1, hi1, ...]`): C0/C1 controls, combining marks, zero-width format characters,
+/// Hangul Jamo medial vowels / trailing consonants, variation selectors, and tag characters.
+priv const ZERO_WIDTH_RANGES: [u32; 130] = [
+    0x0000u32, 0x001Fu32,
+    0x007Fu32, 0x009Fu32,
+    0x0300u32, 0x036Fu32,
+    0x0483u32, 0x0489u32,
+    0x0591u32, 0x05BDu32,
+    0x05BFu32, 0x05BFu32,
+    0x05C1u32, 0x05C2u32,
+    0x05C4u32, 0x05C5u32,
+    0x05C7u32, 0x05C7u32,
+    0x0610u32, 0x061Au32,
+    0x061Cu32, 0x061Cu32,
+    0x064Bu32, 0x065Fu32,
+    0x0670u32, 0x0670u32,
+    0x06D6u32, 0x06DDu32,
+    0x06DFu32, 0x06E4u32,
+    0x06E7u32, 0x06E8u32,
+    0x06EAu32, 0x06EDu32,
+    0x0711u32, 0x0711u32,
+    0x0730u32, 0x074Au32,
+    0x07A6u32, 0x07B0u32,
+    0x07EBu32, 0x07F3u32,
+    0x07FDu32, 0x07FDu32,
+    0x0900u32, 0x0902u32,
+    0x093Au32, 0x093Au32,
+    0x093Cu32, 0x093Cu32,
+    0x0941u32, 0x0948u32,
+    0x094Du32, 0x094Du32,
+    0x0951u32, 0x0957u32,
+    0x0962u32, 0x0963u32,
+    0x0981u32, 0x0981u32,
+    0x09BCu32, 0x09BCu32,
+    0x09C1u32, 0x09C4u32,
+    0x09CDu32, 0x09CDu32,
+    0x09E2u32, 0x09E3u32,
+    0x0E31u32, 0x0E31u32,
+    0x0E34u32, 0x0E3Au32,
+    0x0E47u32, 0x0E4Eu32,
+    0x0EB1u32, 0x0EB1u32,
+    0x0EB4u32, 0x0EBCu32,
+    0x0EC8u32, 0x0ECEu32,
+    0x0F18u32, 0x0F19u32,
+    0x0F35u32, 0x0F35u32,
+    0x0F37u32, 0x0F37u32,
+    0x0F39u32, 0x0F39u32,
+    0x0F71u32, 0x0F7Eu32,
+    0x0F80u32, 0x0F84u32,
+    0x0F86u32, 0x0F87u32,
+    0x0F8Du32, 0x0FBCu32,
+    0x0FC6u32, 0x0FC6u32,
+    0x1160u32, 0x11FFu32,
+    0x1AB0u32, 0x1AFFu32,
+    0x1DC0u32, 0x1DFFu32,
+    0x200Bu32, 0x200Fu32,
+    0x202Au32, 0x202Eu32,
+    0x2060u32, 0x206Fu32,
+    0x20D0u32, 0x20FFu32,
+    0x302Au32, 0x302Du32,
+    0x3099u32, 0x309Au32,
+    0xD7B0u32, 0xD7FFu32,
+    0xFE00u32, 0xFE0Fu32,
+    0xFE20u32, 0xFE2Fu32,
+    0xFEFFu32, 0xFEFFu32,
+    0xE0001u32, 0xE0001u32,
+    0xE0020u32, 0xE007Fu32,
+    0xE0100u32, 0xE01EFu32,
+]
+
+/// Double-width Unicode scalar ranges (inclusive `(lo, hi)` pairs packed sequentially):
+/// East Asian Wide/Fullwidth (CJK, Hangul, Hiragana/Katakana, Fullwidth Forms) and
+/// UTS #51 default-Emoji-presentation symbols/pictographs.
+priv const DOUBLE_WIDTH_RANGES: [u32; 174] = [
+    0x1100u32, 0x115Fu32,
+    0x231Au32, 0x231Bu32,
+    0x2329u32, 0x232Au32,
+    0x23E9u32, 0x23ECu32,
+    0x23F0u32, 0x23F0u32,
+    0x23F3u32, 0x23F3u32,
+    0x25FDu32, 0x25FEu32,
+    0x2614u32, 0x2615u32,
+    0x2648u32, 0x2653u32,
+    0x267Fu32, 0x267Fu32,
+    0x2693u32, 0x2693u32,
+    0x26A1u32, 0x26A1u32,
+    0x26AAu32, 0x26ABu32,
+    0x26BDu32, 0x26BEu32,
+    0x26C4u32, 0x26C5u32,
+    0x26CEu32, 0x26CEu32,
+    0x26D4u32, 0x26D4u32,
+    0x26EAu32, 0x26EAu32,
+    0x26F2u32, 0x26F3u32,
+    0x26F5u32, 0x26F5u32,
+    0x26FAu32, 0x26FAu32,
+    0x26FDu32, 0x26FDu32,
+    0x2705u32, 0x2705u32,
+    0x270Au32, 0x270Bu32,
+    0x2728u32, 0x2728u32,
+    0x274Cu32, 0x274Cu32,
+    0x274Eu32, 0x274Eu32,
+    0x2753u32, 0x2755u32,
+    0x2757u32, 0x2757u32,
+    0x2795u32, 0x2797u32,
+    0x27B0u32, 0x27B0u32,
+    0x27BFu32, 0x27BFu32,
+    0x2B1Bu32, 0x2B1Cu32,
+    0x2B50u32, 0x2B50u32,
+    0x2B55u32, 0x2B55u32,
+    0x2E80u32, 0x303Eu32,
+    0x3040u32, 0x3247u32,
+    0x3250u32, 0x4DBFu32,
+    0x4E00u32, 0xA4C6u32,
+    0xA960u32, 0xA97Cu32,
+    0xAC00u32, 0xD7A3u32,
+    0xF900u32, 0xFAFFu32,
+    0xFE10u32, 0xFE19u32,
+    0xFE30u32, 0xFE6Bu32,
+    0xFF01u32, 0xFF60u32,
+    0xFFE0u32, 0xFFE6u32,
+    0x16FE0u32, 0x18D08u32,
+    0x1AFF0u32, 0x1B2FBu32,
+    0x1F004u32, 0x1F004u32,
+    0x1F0CFu32, 0x1F0CFu32,
+    0x1F18Eu32, 0x1F18Eu32,
+    0x1F191u32, 0x1F19Au32,
+    0x1F1E6u32, 0x1F1FFu32,
+    0x1F200u32, 0x1F251u32,
+    0x1F300u32, 0x1F320u32,
+    0x1F32Du32, 0x1F335u32,
+    0x1F337u32, 0x1F37Cu32,
+    0x1F37Eu32, 0x1F393u32,
+    0x1F3A0u32, 0x1F3CAu32,
+    0x1F3CFu32, 0x1F3D3u32,
+    0x1F3E0u32, 0x1F3F0u32,
+    0x1F3F4u32, 0x1F3F4u32,
+    0x1F3F8u32, 0x1F43Eu32,
+    0x1F440u32, 0x1F440u32,
+    0x1F442u32, 0x1F4FCu32,
+    0x1F4FFu32, 0x1F53Du32,
+    0x1F54Bu32, 0x1F54Eu32,
+    0x1F550u32, 0x1F567u32,
+    0x1F57Au32, 0x1F57Au32,
+    0x1F595u32, 0x1F596u32,
+    0x1F5A4u32, 0x1F5A4u32,
+    0x1F5FBu32, 0x1F64Fu32,
+    0x1F680u32, 0x1F6C5u32,
+    0x1F6CCu32, 0x1F6CCu32,
+    0x1F6D0u32, 0x1F6D2u32,
+    0x1F6D5u32, 0x1F6D7u32,
+    0x1F6DCu32, 0x1F6DFu32,
+    0x1F6EBu32, 0x1F6ECu32,
+    0x1F6F4u32, 0x1F6FCu32,
+    0x1F7E0u32, 0x1F7EBu32,
+    0x1F7F0u32, 0x1F7F0u32,
+    0x1F90Cu32, 0x1F93Au32,
+    0x1F93Cu32, 0x1F945u32,
+    0x1F947u32, 0x1F9FFu32,
+    0x1FA70u32, 0x1FAFFu32,
+    0x20000u32, 0x2FFFDu32,
+    0x30000u32, 0x3FFFDu32,
+]
+
+/// Binary search over a sorted array of inclusive `(lo, hi)` `u32` pairs.
+@inline
+priv fn in_u32_ranges(cp: u32, ranges: [u32]) -> bool {
+    let pairs: u64 = ranges.len() >> 1u64
+    let lo: u64 = 0u64
+    let hi: u64 = pairs
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let idx: u64 = mid << 1u64
+        let r_lo: u32 = ranges[idx]
+        let r_hi: u32 = ranges[idx + 1u64]
+        if cp < r_lo {
+            hi = mid
+        } else if cp > r_hi {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Decodes one UTF-8 scalar at byte offset `pos` in valid UTF-8 slice `b[0..n]`.
+/// Returns `(code_point, byte_len)`.
+@inline
+@overflow(wrap)
+priv fn decode_utf8_bytes(b: [u8], pos: u64, n: u64) -> (u32, u64) {
+    let b0: u8 = b[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if b0 < 0xE0u8 {
+        if pos + 1u64 < n {
+            let cp: u32 = ((b0.to_u32() & 0x1Fu32) << 6u32) | (b[pos + 1u64].to_u32() & 0x3Fu32)
+            return (cp, 2u64)
+        }
+        return (0xFFFDu32, 1u64)
+    }
+    if b0 < 0xF0u8 {
+        if pos + 2u64 < n {
+            let cp: u32 = ((b0.to_u32() & 0x0Fu32) << 12u32)
+                | ((b[pos + 1u64].to_u32() & 0x3Fu32) << 6u32)
+                | (b[pos + 2u64].to_u32() & 0x3Fu32)
+            return (cp, 3u64)
+        }
+        return (0xFFFDu32, 1u64)
+    }
+    if pos + 3u64 < n {
+        let cp: u32 = ((b0.to_u32() & 0x07u32) << 18u32)
+            | ((b[pos + 1u64].to_u32() & 0x3Fu32) << 12u32)
+            | ((b[pos + 2u64].to_u32() & 0x3Fu32) << 6u32)
+            | (b[pos + 3u64].to_u32() & 0x3Fu32)
+        return (cp, 4u64)
+    }
+    (0xFFFDu32, 1u64)
+}
+
+/// Decodes the UTF-8 scalar immediately preceding byte offset `end` (`end > 0`).
+/// Returns `(code_point, start_offset)`.
+@inline
+@overflow(wrap)
+priv fn decode_prev_utf8_bytes(b: [u8], end: u64) -> (u32, u64) {
+    let start: u64 = end - 1u64
+    if b[start] < 0x80u8 {
+        return (b[start].to_u32(), start)
+    }
+    while start > 0u64 && (b[start] & 0xC0u8) == 0x80u8 {
+        start -= 1u64
+    }
+    let (cp, _) = decode_utf8_bytes(b, start, end)
+    (cp, start)
+}
+
+/// Returns whether Unicode code point `cp` is whitespace (matching Rust `char::is_whitespace`).
+@inline
+priv fn is_unicode_whitespace(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        cp == 0x20u32 || (cp >= 0x09u32 && cp <= 0x0Du32)
+    } else {
+        cp == 0x0085u32
+            || cp == 0x00A0u32
+            || cp == 0x1680u32
+            || (cp >= 0x2000u32 && cp <= 0x200Au32)
+            || cp == 0x2028u32
+            || cp == 0x2029u32
+            || cp == 0x202Fu32
+            || cp == 0x205Fu32
+            || cp == 0x3000u32
+    }
+}
+
+/// Returns whether Unicode code point `cp` is alphanumeric (ASCII letters/digits plus major
+/// Unicode letter and decimal digit blocks, matching `HyphenSplitter` requirements).
+@inline
+priv fn is_unicode_alphanumeric(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        (cp >= 0x30u32 && cp <= 0x39u32)
+            || (cp >= 0x41u32 && cp <= 0x5Au32)
+            || (cp >= 0x61u32 && cp <= 0x7Au32)
+    } else if cp <= 0x00FFu32 {
+        (cp >= 0x00C0u32 && cp != 0x00D7u32 && cp != 0x00F7u32)
+            || cp == 0x00AAu32
+            || cp == 0x00B5u32
+            || cp == 0x00BAu32
+    } else if cp <= 0x02AFu32 {
+        true
+    } else if cp >= 0x0370u32 && cp <= 0x052Fu32 {
+        cp != 0x037Eu32 && cp != 0x0387u32
+    } else if cp >= 0x0531u32 && cp <= 0x1FFFu32 {
+        !in_u32_ranges(cp, ZERO_WIDTH_RANGES)
+    } else if cp >= 0x3041u32 && cp <= 0xD7A3u32 {
+        true
+    } else if cp >= 0xF900u32 && cp <= 0xFAFFu32 {
+        true
+    } else if cp >= 0xFF10u32 && cp <= 0xFF19u32 {
+        true
+    } else if cp >= 0xFF21u32 && cp <= 0xFF3Au32 {
+        true
+    } else if cp >= 0xFF41u32 && cp <= 0xFF5Au32 {
+        true
+    } else if cp >= 0x20000u32 && cp <= 0x3FFFDu32 {
+        true
+    } else {
+        false
+    }
+}
+
+/// Terminal display width (0, 1, or 2 columns) of a single Unicode scalar `cp`.
+///
+/// Mirrors `unicode-width` (`UnicodeWidthChar::width(ch).unwrap_or(0)`) used by
+/// `mgeisler/textwrap`: printable ASCII is 1, controls and combining marks are 0,
+/// East Asian Wide/Fullwidth and default-emoji pictographs are 2, and all other scalars are 1.
+@inline
+pub fn char_display_width(cp: u32) -> u64 {
+    if cp >= 0x20u32 && cp <= 0x7Eu32 {
+        return 1u64
+    }
+    if cp < 0xA0u32 {
+        return 0u64
+    }
+    if cp < 0x0300u32 {
+        return 1u64
+    }
+    if in_u32_ranges(cp, ZERO_WIDTH_RANGES) {
+        return 0u64
+    }
+    if cp >= 0x1100u32 && in_u32_ranges(cp, DOUBLE_WIDTH_RANGES) {
+        return 2u64
+    }
+    1u64
+}
+
+/// Skips an ANSI escape sequence starting at byte offset `pos` inside byte slice `b[0..n]`.
+///
+/// Supports:
+/// - CSI sequences (`\x1b[` followed by bytes up to and including final byte `0x40..=0x7E`)
+/// - OSC sequences including OSC 8 hyperlinks (`\x1b]` terminated by `\x1b\\` or BEL `\x07`)
+/// - Any other `\x1b<char>` pair (advancing over one complete UTF-8 scalar so char boundaries
+///   are never split, matching `mgeisler/textwrap` issue #390)
+///
+/// Returns the byte offset immediately after the skipped escape sequence, or `pos` if `b[pos]`
+/// is not `0x1B`.
+@inline
+@overflow(wrap)
+priv fn skip_ansi_bytes(b: [u8], pos: u64, n: u64) -> u64 {
+    if pos >= n || b[pos] != 0x1Bu8 {
+        return pos
+    }
+    let i: u64 = pos + 1u64
+    if i >= n {
+        return n
+    }
+    let next: u8 = b[i]
+    if next == 0x5Bu8 {
+        // CSI: "\x1b[" ... final byte in 0x40..=0x7E
+        i += 1u64
+        while i < n {
+            let c: u8 = b[i]
+            i += 1u64
+            if c >= 0x40u8 && c <= 0x7Eu8 {
+                break
+            }
+        }
+        return i
+    }
+    if next == 0x5Du8 {
+        // OSC (e.g. OSC 8 hyperlinks): "\x1b]" ... BEL ('\x07') or ST ("\x1b\\")
+        i += 1u64
+        let last: u8 = 0x5Du8
+        while i < n {
+            let c: u8 = b[i]
+            i += 1u64
+            if c == 0x07u8 || (c == 0x5Cu8 && last == 0x1Bu8) {
+                break
+            }
+            last = c
+        }
+        return i
+    }
+    // Any other char after ESC: consume one complete UTF-8 scalar.
+    let step: u64 = std.text.scalar_len(next)
+    if i + step <= n { i + step } else { n }
+}
+
+/// If `s` starts an ANSI escape sequence (CSI or OSC) at byte offset `at`, returns the byte
+/// offset immediately after that sequence; otherwise returns `at`.
+pub fn skip_ansi_escape_sequence(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    skip_ansi_bytes(b, at, b.len())
+}
+
+/// Computes the display width in terminal columns of byte range `s[start..end]`, skipping
+/// ANSI CSI and OSC (including OSC 8 hyperlink) escape sequences.
+///
+/// Uses an ASCII fast path (`0x20..=0x7E` -> `+1` without UTF-8 decoding).
+@overflow(wrap)
+pub fn display_width_range(s: str, start: u64, end: u64) -> u64 {
+    let b: [u8] = s
+    let n: u64 = if end <= b.len() { end } else { b.len() }
+    let i: u64 = start
+    let width: u64 = 0u64
+    while i < n {
+        let byte: u8 = b[i]
+        // Single-comparison printable ASCII fast path: 0x20..=0x7E
+        if (byte - 0x20u8) < 95u8 {
+            width += 1u64
+            i += 1u64
+        } else if byte == 0x1Bu8 {
+            i = skip_ansi_bytes(b, i, n)
+        } else if byte < 0x80u8 {
+            // C0 control or DEL (0x7F): zero width
+            i += 1u64
+        } else {
+            let (cp, step) = decode_utf8_bytes(b, i, n)
+            width += char_display_width(cp)
+            i += step
+        }
+    }
+    width
+}
+
+/// Computes the terminal display width of `text` in columns while ignoring ANSI CSI and OSC 8
+/// escape sequences.
+///
+/// Exact parity with `mgeisler/textwrap::core::display_width`: printable ASCII is 1 column per
+/// byte (fast path without UTF-8 decoding), combining marks and controls are 0, and CJK/Fullwidth/
+/// default-Emoji scalars are 2.
+@inline
+pub fn display_width(text: str) -> u64 {
+    display_width_range(text, 0u64, text.len())
+}
+
+/// Zero-copy byte span `[start..end)` inside a line, used by custom `WordSeparator` hooks.
+@derive(Copy, Eq, Show)
+pub struct WordSpan {
+    /// Start byte offset (inclusive).
+    pub start: u64
+    /// End byte offset (exclusive, including any trailing spaces).
+    pub end: u64
+}
+
+/// Zero-copy range of fragment indices `[start..end)` forming one wrapped output line.
+@derive(Copy, Eq, Show)
+pub struct LineRange {
+    /// Index of the first fragment on this line (inclusive).
+    pub start: u64
+    /// Index past the last fragment on this line (exclusive).
+    pub end: u64
+}
+
+/// Abstract wrappable unit for `wrap_first_fit` and `wrap_optimal_fit`.
+///
+/// Mirrors `mgeisler/textwrap::core::Fragment`: any type providing displayed width, trailing
+/// whitespace width, and end-of-line penalty width can be wrapped with either algorithm.
+pub trait Fragment {
+    /// Displayed width of the fragment content.
+    fn width(f: Self) -> f64
+    /// Displayed width of the whitespace following the fragment when it is not at line end.
+    fn whitespace_width(f: Self) -> f64
+    /// Displayed width of the penalty (e.g. `"-"`) inserted if the fragment ends a line.
+    fn penalty_width(f: Self) -> f64
+}
+
+/// Zero-copy representation of a wrappable word inside a source line.
+///
+/// Stores byte offsets and cached column widths directly as `Copy` `u64` fields, avoiding any
+/// per-word `str` heap allocation or cloning during tokenization, splitting, and wrapping.
+@derive(Copy, Eq, Show)
+pub struct Word {
+    /// Start byte offset of the word inside the source line.
+    pub start: u64
+    /// End byte offset of the word content (exclusive, before trailing spaces).
+    pub end: u64
+    /// Byte length of trailing ASCII spaces immediately following `end`.
+    pub whitespace_len: u64
+    /// Byte length of the line-end penalty string (`0` for `""`, `1` for `"-"`).
+    pub penalty_len: u64
+    /// Cached terminal display width of `line[start..end]`.
+    pub width: u64
+    /// Cached display width of the trailing whitespace.
+    pub whitespace_width: u64
+    /// Cached display width of the line-end penalty.
+    pub penalty_width: u64
+}
+
+impl Fragment for Word {
+    @inline
+    fn width(f: Self) -> f64 {
+        f.width.to_f64()
+    }
+    @inline
+    fn whitespace_width(f: Self) -> f64 {
+        f.whitespace_width.to_f64()
+    }
+    @inline
+    fn penalty_width(f: Self) -> f64 {
+        f.penalty_width.to_f64()
+    }
+}
+
+/// Constructs a `Word` from byte range `[start..total_end)` of `line`.
+///
+/// Any trailing run of ASCII spaces (`' '`) is recorded in `whitespace_len` / `whitespace_width`.
+pub fn Word.from_range(line: str, start: u64, total_end: u64) -> Word {
+    let b: [u8] = line
+    let clamped_end: u64 = if total_end <= b.len() { total_end } else { b.len() }
+    let clamped_start: u64 = if start <= clamped_end { start } else { clamped_end }
+    let content_end: u64 = clamped_end
+    while content_end > clamped_start && b[content_end - 1u64] == 32u8 {
+        content_end -= 1u64
+    }
+    let ws_len: u64 = clamped_end - content_end
+    let w: u64 = display_width_range(line, clamped_start, content_end)
+    Word {
+        start: clamped_start,
+        end: content_end,
+        whitespace_len: ws_len,
+        penalty_len: 0u64,
+        width: w,
+        whitespace_width: ws_len,
+        penalty_width: 0u64,
+    }
+}
+
+/// Constructs a `Word` covering the entire string `s`, splitting off trailing `' '` spaces.
+pub fn Word.from_str(s: str) -> Word {
+    Word.from_range(s, 0u64, s.len())
+}
+
+/// Constructs a `Word` from a `WordSpan` inside `line`, clamping to valid UTF-8 boundaries.
+pub fn Word.from_span(line: str, span: WordSpan) -> Word {
+    let n: u64 = line.len()
+    let raw_end: u64 = if span.end <= n { span.end } else { n }
+    let raw_start: u64 = if span.start <= raw_end { span.start } else { raw_end }
+    let s_bound: u64 = line.floor_char_boundary(raw_start)
+    let e_bound: u64 = line.floor_char_boundary(raw_end)
+    Word.from_range(line, s_bound, e_bound)
+}
+
+/// Returns the full `WordSpan` (word content plus trailing whitespace) of `w`.
+@inline
+pub fn Word.to_span(w: Word) -> WordSpan {
+    WordSpan { start: w.start, end: w.end + w.whitespace_len }
+}
+
+/// Constructs an empty zero-width `Word` anchored at byte offset `pos`.
+@inline
+pub fn Word.empty_at(pos: u64) -> Word {
+    Word {
+        start: pos,
+        end: pos,
+        whitespace_len: 0u64,
+        penalty_len: 0u64,
+        width: 0u64,
+        whitespace_width: 0u64,
+        penalty_width: 0u64,
+    }
+}
+
+/// Zero-copy `view str` of the word's non-whitespace content inside `line`.
+@inline
+pub fn Word.word_view(w: Word, line: str) -> view str {
+    line[w.start..w.end]
+}
+
+/// Zero-copy `view str` of the word's trailing whitespace inside `line`.
+@inline
+pub fn Word.whitespace_view(w: Word, line: str) -> view str {
+    line[w.end..w.end + w.whitespace_len]
+}
+
+/// Returns the penalty string (`"-"` or `""`) inserted if `w` falls at the end of a line.
+@inline
+pub fn Word.penalty_str(w: Word) -> str {
+    if w.penalty_len > 0u64 { "-" } else { "" }
+}
+
+/// Total byte span covered by `w` in its source line (`word + trailing whitespace`).
+@inline
+pub fn Word.byte_len(w: Word) -> u64 {
+    (w.end - w.start) + w.whitespace_len
+}
+
+/// Breaks `w` into smaller `Word` pieces each of display width at most `line_width`, appending
+/// them to `out`. ANSI escape sequences stay attached to the surrounding text and are never split.
+/// The original trailing whitespace and penalty are attached to the final piece.
+@overflow(wrap)
+pub fn Word.break_apart_into(w: Word, line: str, line_width: u64, mut out: Vec<Word>) {
+    let b: [u8] = line
+    let limit: u64 = w.end
+    let piece_start: u64 = w.start
+    let piece_width: u64 = 0u64
+    let i: u64 = w.start
+
+    while i < limit {
+        let byte: u8 = b[i]
+        if byte == 0x1Bu8 {
+            i = skip_ansi_bytes(b, i, limit)
+            continue
+        }
+        let step: u64 = 1u64
+        let cw: u64 = if (byte - 0x20u8) < 95u8 {
+            1u64
+        } else if byte < 0x80u8 {
+            0u64
+        } else {
+            let (cp, len) = decode_utf8_bytes(b, i, limit)
+            step = len
+            char_display_width(cp)
+        }
+
+        if cw > 0u64 && piece_width > 0u64 && piece_width + cw > line_width {
+            out.push(Word {
+                start: piece_start,
+                end: i,
+                whitespace_len: 0u64,
+                penalty_len: 0u64,
+                width: piece_width,
+                whitespace_width: 0u64,
+                penalty_width: 0u64,
+            })
+            piece_start = i
+            piece_width = cw
+        } else {
+            piece_width += cw
+        }
+        i += step
+    }
+
+    if piece_start < limit || w.start == limit {
+        out.push(Word {
+            start: piece_start,
+            end: limit,
+            whitespace_len: w.whitespace_len,
+            penalty_len: w.penalty_len,
+            width: piece_width,
+            whitespace_width: w.whitespace_width,
+            penalty_width: w.penalty_width,
+        })
+    }
+}
+
+/// Forcibly breaks any `Word` in `words` whose display width exceeds `line_width` into smaller
+/// zero-copy `Word` fragments (without inserting hyphens).
+pub fn break_words(line: str, words: [Word], line_width: u64) -> Vec<Word> {
+    let out: Vec<Word> = Vec.with_capacity<Word>(words.len())
+    for i in 0u64..words.len() {
+        let w: Word = words[i]
+        if w.width > line_width {
+            w.break_apart_into(line, line_width, mut out)
+        } else {
+            out.push(w)
+        }
+    }
+    out
+}

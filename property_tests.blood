@@ -1,0 +1,228 @@
+/// Property, budget, and differential fuzz tests using `std.Tape`:
+/// 1. O(n) SMAWK `wrap_optimal_fit` == independent O(n^2) DP oracle exact minimum cost.
+/// 2. `wrap_first_fit_ascii` fast path == general `wrap_first_fit` pipeline.
+/// 3. Zero heap allocations (`@budget(max_heap_allocs: 0)`) for `display_width`.
+/// 4. `indent` / `dedent` roundtrips, `fill` / `wrap` equivalence, `fill_inplace` byte-length
+///    invariants, and trap-free execution on arbitrary ASCII + Unicode + ANSI escape strings.
+namespace textwrap
+
+@derive(Copy, Eq, Show)
+priv struct PropFrag {
+    priv w: f64
+    priv ws: f64
+    priv pen: f64
+}
+
+impl Fragment for PropFrag {
+    fn width(f: Self) -> f64 { f.w }
+    fn whitespace_width(f: Self) -> f64 { f.ws }
+    fn penalty_width(f: Self) -> f64 { f.pen }
+}
+
+priv const ASCII_ALPHA: [u8; 10] = [32u8, 32u8, 97u8, 98u8, 99u8, 100u8, 45u8, 47u8, 46u8, 10u8]
+
+priv fn draw_ascii_paragraph(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: str = std.text.with_capacity(n)
+    for _ in 0u64..n {
+        let idx: u64 = t.pick(ASCII_ALPHA.len())
+        out.push_byte(ASCII_ALPHA[idx] & 127u8)
+    }
+    out
+}
+
+priv fn draw_printable_single_line(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: str = std.text.with_capacity(n)
+    for _ in 0u64..n {
+        let k: u64 = t.pick(8u64)
+        if k < 3u64 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte((97u64 + (k - 3u64)).to_u8() & 127u8)
+        }
+    }
+    out
+}
+
+priv fn draw_mixed_unicode_ansi(mut t: std.Tape, max_tokens: u64) -> str {
+    let tokens: [str; 14] = [
+        "a", "bc", " ", "  ", "-", "/", "\n", "\r\n",
+        "é", "e\u{0301}", "你", "😂", "\u{00A0}", "\u{1b}[31m",
+    ]
+    let n: u64 = t.pick(max_tokens + 1u64)
+    let out: str = std.text.with_capacity(n * 4u64)
+    for _ in 0u64..n {
+        out.push(tokens[t.pick(tokens.len())])
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn measure_zero_alloc(s: str) -> u64 {
+    display_width(s)
+}
+
+test "budget: display_width performs zero heap allocations across ASCII, Unicode, and ANSI" {
+    assert measure_zero_alloc("Hello, pure Blood world!") == 24u64
+    assert measure_zero_alloc("\u{1b}[31mCafé Rouge\u{1b}[0m") == 10u64
+    assert measure_zero_alloc("\u{1b}]8;;http://example.com\u{1b}\\Link\u{1b}]8;;\u{1b}\\") == 4u64
+    assert measure_zero_alloc("Cafe\u{0301} 你好 😂🔥") == 14u64
+}
+
+test "property: O(n) SMAWK wrap_optimal_fit matches O(n^2) DP oracle exact minimum cost" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let n: u64 = t.pick(64u64)
+        let frags: Vec<PropFrag> = Vec.with_capacity<PropFrag>(n)
+        for _ in 0u64..n {
+            let w: f64 = (1u64 + t.pick(12u64)).to_f64()
+            let ws: f64 = (t.pick(3u64)).to_f64()
+            let pen: f64 = if t.pick(5u64) == 0u64 { 1.0 } else { 0.0 }
+            frags.push(PropFrag { w, ws, pen })
+        }
+        // Test both uniform line widths and standard hanging indents (w0 <= w1) where the
+        // Knuth-Plass cost matrix is strictly totally monotone.
+        let base_w: u64 = 6u64 + t.pick(26u64)
+        let delta: u64 = t.pick(8u64)
+        let lw: [f64; 2] = [base_w.to_f64(), (base_w + delta).to_f64()]
+        let pen: Penalties = Penalties {
+            nline_penalty: 500u64 + t.pick(1000u64),
+            overflow_penalty: 1000u64 + t.pick(2500u64),
+            short_last_line_fraction: 2u64 + t.pick(5u64),
+            short_last_line_penalty: t.pick(60u64),
+            hyphen_penalty: t.pick(50u64),
+        }
+
+        let smawk_lines: Vec<LineRange> = wrap_optimal_fit<PropFrag>(frags.view_of(), lw, pen)?
+        let (_, dp_cost) = wrap_optimal_fit_dp_oracle<PropFrag>(frags.view_of(), lw, pen)
+        let smawk_cost: f64 = eval_wrap_cost<PropFrag>(frags.view_of(), smawk_lines.view_of(), lw, pen)
+
+        if n == 0u64 {
+            assert smawk_lines == [LineRange { start: 0u64, end: 0u64 }]
+        } else {
+            let cursor: u64 = 0u64
+            for k in 0u64..smawk_lines.len() {
+                assert smawk_lines[k].start == cursor
+                assert smawk_lines[k].end > smawk_lines[k].start
+                cursor = smawk_lines[k].end
+            }
+            assert cursor == n
+        }
+
+        // Exact optimal cost parity against brute-force O(n^2) DP oracle
+        assert smawk_cost == dp_cost
+    }
+}
+
+test "property: wrap_first_fit_ascii matches general FirstFit AsciiSpace pipeline" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let line: str = draw_printable_single_line(mut t, 48u64)
+        let width: u64 = t.pick(20u64)
+        let break_w: bool = t.pick(2u64) == 1u64
+        let keep_sp: bool = t.pick(2u64) == 1u64
+
+        let fast_ranges: Vec<LineRange> = wrap_first_fit_ascii_with(line, width, width, break_w, keep_sp, false)
+        let fast_lines: Vec<str> = Vec.with_capacity<str>(fast_ranges.len())
+        for i in 0u64..fast_ranges.len() {
+            fast_lines.push(line[fast_ranges[i].start..fast_ranges[i].end].clone())
+        }
+
+        let words: Vec<Word> = find_words_ascii_space(line)
+        let broken: Vec<Word> = if break_w { break_words(line, words.view_of(), width) } else { words }
+        let wrapped: Vec<LineRange> = wrap_first_fit<Word>(broken.view_of(), [width.to_f64()])
+        let slow_lines: Vec<str> = Vec.with_capacity<str>(wrapped.len())
+        for i in 0u64..wrapped.len() {
+            let r: LineRange = wrapped[i]
+            if r.start >= r.end {
+                slow_lines.push("")
+            } else {
+                let first: Word = broken[r.start]
+                let last: Word = broken[r.end - 1u64]
+                let end_b: u64 = if keep_sp { last.end + last.whitespace_len } else { last.end }
+                slow_lines.push(line[first.start..end_b].clone())
+            }
+        }
+        assert fast_lines == slow_lines
+    }
+}
+
+test "property: indent and dedent roundtrip on non-indented lines with whitespace prefixes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let prefixes: [str; 4] = ["  ", "    ", "\t\t", " \t "]
+    let line_pool: [str; 5] = ["alpha", "beta gamma", "x", "", "delta."]
+    for _ in 0u64..20u64 {
+        let count: u64 = 1u64 + t.pick(5u64)
+        let doc: str = ""
+        for i in 0u64..count {
+            if i > 0u64 {
+                doc.push("\n")
+            }
+            doc.push(line_pool[t.pick(line_pool.len())])
+        }
+        if t.pick(2u64) == 1u64 {
+            doc.push("\n")
+        }
+        let pfx: str = prefixes[t.pick(prefixes.len())]
+        assert dedent(indent(doc, pfx)) == doc
+    }
+}
+
+test "property: fill equals joined wrap and respects width with break_words on ASCII" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let s: str = draw_ascii_paragraph(mut t, 50u64)
+        let width: u64 = 1u64 + t.pick(20u64)
+        let use_ff: bool = t.pick(2u64) == 1u64
+        let algo: WrapAlgorithm = if use_ff { WrapAlgorithm.FirstFit } else { WrapAlgorithm.new_optimal_fit() }
+        let opts: Options = Options.new(width).with_wrap_algorithm(algo)
+
+        let lines: Vec<str> = wrap_with(s, opts)
+        let filled: str = fill_with(s, opts)
+        assert filled == std.text.join(lines, "\n")
+
+        if use_ff {
+            for i in 0u64..lines.len() {
+                assert display_width(lines[i]) <= width
+            }
+        }
+    }
+}
+
+test "property: fill_inplace preserves byte length and only converts spaces to newlines" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let orig: str = draw_ascii_paragraph(mut t, 50u64)
+        let width: u64 = t.pick(20u64)
+        let copy: str = orig.clone()
+        fill_inplace(mut copy, width)
+        assert copy.len() == orig.len()
+        let ob: [u8] = orig
+        let cb: [u8] = copy
+        for i in 0u64..ob.len() {
+            assert cb[i] == ob[i] || (ob[i] == 32u8 && cb[i] == 10u8)
+        }
+    }
+}
+
+test "property: arbitrary mixed Unicode + ANSI inputs never trap across entire API" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let s: str = draw_mixed_unicode_ansi(mut t, 24u64)
+        let w: u64 = t.pick(16u64)
+        let dw: u64 = display_width(s)
+        assert dw <= s.len()
+
+        let _ = wrap(s, w)
+        let _ = wrap_with(s, Options.new(w).with_word_separator(WordSeparator.AsciiSpace).with_wrap_algorithm(WrapAlgorithm.FirstFit))
+        let _ = wrap_with(s, Options.new(w).with_word_splitter(WordSplitter.EnUsHyphenation).with_initial_indent("> "))
+        let _ = fill(s, w)
+        let _ = indent(s, "  ")
+        let _ = dedent(s)
+        let (_, _) = unfill(s)
+        let _ = refill(s, w)
+        let cols: u64 = 1u64 + t.pick(3u64)
+        let _ = wrap_columns(s, cols, w + 4u64, "|", "|", "|")
+    }
+}

@@ -1,0 +1,465 @@
+/// Comprehensive end-to-end tests ported from `mgeisler/textwrap`:
+/// `wrap.rs`, `fill.rs`, `options.rs`, `line_ending.rs`, `indentation.rs`,
+/// `tests/indent.rs`, `refill.rs`, and `columns.rs`.
+namespace textwrap
+
+// --- Options & LineEnding Tests (options.rs, line_ending.rs) ---
+
+test "Options.new defaults and fluent builders" {
+    let opts: Options = Options.new(80u64)
+    assert opts.width == 80u64
+    assert opts.line_ending == LineEnding.LF
+    assert opts.initial_indent == ""
+    assert opts.subsequent_indent == ""
+    assert opts.break_words == true
+    assert opts.preserve_trailing_space == false
+    assert opts.word_separator == WordSeparator.UnicodeBreakProperties
+    assert opts.wrap_algorithm == WrapAlgorithm.new_optimal_fit()
+    assert opts.word_splitter == WordSplitter.HyphenSplitter
+
+    let custom: Options = Options.new(42u64)
+        .with_line_ending(LineEnding.CRLF)
+        .with_initial_indent("* ")
+        .with_subsequent_indent("  ")
+        .with_break_words(false)
+        .with_preserve_trailing_space(true)
+        .with_wrap_algorithm(WrapAlgorithm.FirstFit)
+        .with_word_separator(WordSeparator.AsciiSpace)
+        .with_word_splitter(WordSplitter.NoHyphenation)
+    assert custom.width == 42u64
+    assert custom.line_ending == LineEnding.CRLF
+    assert custom.initial_indent == "* "
+    assert custom.subsequent_indent == "  "
+    assert custom.break_words == false
+    assert custom.preserve_trailing_space == true
+    assert custom.wrap_algorithm == WrapAlgorithm.FirstFit
+    assert custom.word_separator == WordSeparator.AsciiSpace
+    assert custom.word_splitter == WordSplitter.NoHyphenation
+}
+
+test "non_empty_lines handles LF, CRLF, blank runs, and unterminated lines" {
+    let s: str = "LF\nCRLF\r\n\r\n\nunterminated"
+    let nel: Vec<NonEmptyLine> = non_empty_lines(s)
+    assert nel.len() == 3u64
+    assert s[nel[0u64].span.start..nel[0u64].span.end] == "LF"
+    assert nel[0u64].ending == Option<LineEnding>.Some(LineEnding.LF)
+    assert s[nel[1u64].span.start..nel[1u64].span.end] == "CRLF"
+    assert nel[1u64].ending == Option<LineEnding>.Some(LineEnding.CRLF)
+    assert s[nel[2u64].span.start..nel[2u64].span.end] == "unterminated"
+    assert nel[2u64].ending == Option<LineEnding>.None
+
+    assert non_empty_lines("\r\n\n\n\r\n").is_empty()
+    assert non_empty_lines("").is_empty()
+}
+
+// --- wrap() Tests (wrap.rs) ---
+
+test "wrap core cases: no_wrap, simple, multiple_words, long_word, max_width" {
+    assert wrap("foo", 10u64) == ["foo"]
+    assert wrap("foo bar baz", 5u64) == ["foo", "bar", "baz"]
+    assert wrap("foo bar baz", 10u64) == ["foo bar", "baz"]
+    assert wrap("foo", 0u64) == ["f", "o", "o"]
+    assert wrap("foo bar", 0u64) == ["f", "o", "o", "b", "a", "r"]
+    assert wrap("foo bar", std.u64.MAX) == ["foo bar"]
+    assert wrap("textwrap: a small library for wrapping text.", 18u64) == [
+        "textwrap: a", "small library for", "wrapping text.",
+    ]
+    assert wrap("Memory safety without garbage collection.", 15u64) == [
+        "Memory safety", "without garbage", "collection.",
+    ]
+}
+
+test "wrap leading, interior, trailing, and preserved trailing whitespace" {
+    assert wrap("Foo   bar baz", 10u64) == ["Foo   bar", "baz"]
+    assert wrap("Foo   bar baz", 8u64) == ["Foo", "bar baz"]
+    assert wrap("  foo bar", 8u64) == ["  foo", "bar"]
+    assert wrap("  foo bar", 6u64) == ["  foo", "bar"]
+    assert wrap("  foo bar", 4u64) == ["", "foo", "bar"]
+    assert wrap(" foobar baz", 6u64) == ["", "foobar", "baz"]
+    assert wrap("foo     bar     baz  ", 5u64) == ["foo", "bar", "baz"]
+
+    let opts: Options = Options.new(5u64).with_preserve_trailing_space(true)
+    assert wrap_with("foo     bar     baz  ", opts) == ["foo     ", "bar     ", "baz  "]
+    assert wrap_with("foo bar baz", Options.new(10u64).with_preserve_trailing_space(true)) == [
+        "foo bar ", "baz",
+    ]
+    assert wrap("  ", 80u64) == [""]
+    assert wrap("  \n  ", 80u64) == ["", ""]
+    assert wrap("  \n \n  \n ", 80u64) == ["", "", "", ""]
+
+    let keep80: Options = Options.new(80u64).with_preserve_trailing_space(true)
+    assert wrap_with("  ", keep80) == ["  "]
+    assert wrap_with("  \n  ", keep80) == ["  ", "  "]
+    assert wrap_with("  \n \n  \n ", keep80) == ["  ", " ", "  ", " "]
+}
+
+test "wrap regressions: issues 99, 129, 193, wide characters, Hangul, colored text" {
+    // Issue 99
+    assert wrap("aaabbbccc x yyyzzzwww", 9u64) == ["aaabbbccc", "x", "yyyzzzwww"]
+
+    // Issue 129 (en-dash multi-byte UTF-8)
+    let opt129: Options = Options.new(1u64).with_word_separator(WordSeparator.AsciiSpace)
+    assert wrap_with("x – x", opt129) == ["x", "–", "x"]
+
+    // Wide characters & Hangul
+    assert wrap("Hello, World!", 15u64) == ["Hello, World!"]
+    assert wrap_with("Ｈｅｌｌｏ, Ｗｏｒｌｄ!", Options.new(15u64).with_word_separator(WordSeparator.AsciiSpace)) == [
+        "Ｈｅｌｌｏ,", "Ｗｏｒｌｄ!",
+    ]
+    assert wrap_with("Ｈｅｌｌｏ, Ｗｏｒｌｄ!", Options.new(15u64).with_word_separator(WordSeparator.UnicodeBreakProperties)) == [
+        "Ｈｅｌｌｏ, Ｗ", "ｏｒｌｄ!",
+    ]
+    assert wrap("안녕하세요", 8u64) == ["안녕하세", "요"]
+    assert wrap_with("Ｈｅｌｌｏ", Options.new(5u64).with_word_separator(WordSeparator.AsciiSpace)) == [
+        "Ｈｅ", "ｌｌ", "ｏ",
+    ]
+    assert wrap("foobarbaz", 3u64) == ["foo", "bar", "baz"]
+    assert wrap("foobar", 0u64) == ["f", "o", "o", "b", "a", "r"]
+    assert wrap("testx y", 4u64) == ["test", "x y"]
+
+    // Issue 193
+    let nb3: Options = Options.new(3u64).with_break_words(false)
+    assert wrap_with("small large tiny", nb3) == ["small", "large", "tiny"]
+    assert wrap_with("small  large   tiny", nb3) == ["small", "large", "tiny"]
+    let nb1: Options = Options.new(1u64).with_break_words(false)
+    assert wrap_with("fooo x y", nb1) == ["fooo", "x", "y"]
+    assert wrap_with("fooo   x     y", nb1) == ["fooo", "x", "y"]
+
+    // Colored text (ANSI escapes do not inflate width)
+    let green_hello: str = "\u{1b}[0m\u{1b}[32mHello\u{1b}[0m"
+    let blue_world: str = "\u{1b}[0m\u{1b}[34mWorld!\u{1b}[0m"
+    assert wrap("${green_hello} ${blue_world}", 6u64) == [green_hello, blue_world]
+}
+
+test "wrap indentation: initial_indent, subsequent_indent, emojis, break_words, multi-line" {
+    assert wrap_with("", Options.new(10u64).with_initial_indent("!!!")) == ["!!!"]
+    assert wrap_with("foo", Options.new(10u64).with_initial_indent(">>>")) == [">>>foo"]
+    assert wrap_with("x x x x x x x x x x x x x", Options.new(10u64).with_initial_indent("👉👉")) == [
+        "👉👉x x x", "x x x x x", "x x x x x",
+    ]
+    assert wrap_with("foo bar baz", Options.new(6u64).with_initial_indent("* ").with_subsequent_indent("  ")) == [
+        "* foo", "  bar", "  baz",
+    ]
+    assert wrap_with("foo\nbar\nbaz", Options.new(10u64).with_initial_indent("  ")) == [
+        "  foo", "bar", "baz",
+    ]
+    assert wrap_with("foo\nbar\nbaz", Options.new(10u64).with_subsequent_indent("  ")) == [
+        "foo", "  bar", "  baz",
+    ]
+    assert wrap_with("foobarbaz", Options.new(5u64).with_initial_indent("* ").with_subsequent_indent("  ")) == [
+        "* foo", "  bar", "  baz",
+    ]
+    assert wrap_with("foobarbaz", Options.new(5u64).with_initial_indent("-->")) == [
+        "-->", "fooba", "rbaz",
+    ]
+    assert wrap_with("This is a little example.", Options.new(12u64).with_initial_indent("* ").with_subsequent_indent("  ")) == [
+        "* This is", "  a little", "  example.",
+    ]
+    assert wrap_with(
+        "This is a little example.",
+        Options.new(12u64).with_initial_indent("* ").with_subsequent_indent("  ").with_wrap_algorithm(WrapAlgorithm.FirstFit),
+    ) == [
+        "* This is a", "  little", "  example.",
+    ]
+}
+
+test "wrap hyphens, WordSplitter.NoHyphenation, and WordSplitter.EnUsHyphenation" {
+    assert wrap("foo-bar", 5u64) == ["foo-", "bar"]
+    assert wrap_with("foobar-", Options.new(5u64).with_break_words(false)) == ["foobar-"]
+    assert wrap("foo-bar-baz", 5u64) == ["foo-", "bar-", "baz"]
+    assert wrap_with("The --foo-bar flag.", Options.new(5u64).with_break_words(false)) == [
+        "The", "--foo-", "bar", "flag.",
+    ]
+    assert wrap_with("foo--bar", Options.new(4u64).with_break_words(false)) == ["foo--bar"]
+    assert wrap("Na2-CH4", 5u64) == ["Na2-", "CH4"]
+    assert wrap_with("foo(-)bar", Options.new(5u64).with_break_words(false)) == ["foo(-)bar"]
+    assert wrap("foo-bar-baz", 9u64) == ["foo-bar-", "baz"]
+    assert wrap_with("foobar-baz", Options.new(5u64).with_break_words(false)) == ["foobar-", "baz"]
+    assert wrap_with("foo bar-baz", Options.new(8u64).with_word_splitter(WordSplitter.HyphenSplitter)) == [
+        "foo bar-", "baz",
+    ]
+    assert wrap_with("foo bar-baz", Options.new(8u64).with_word_splitter(WordSplitter.NoHyphenation)) == [
+        "foo", "bar-baz",
+    ]
+
+    // EnUsHyphenation parity with all upstream #[cfg(feature = "hyphenation")] tests!
+    assert wrap_with(
+        "textwrap: a small library for wrapping text.",
+        Options.new(18u64).with_word_splitter(WordSplitter.EnUsHyphenation),
+    ) == ["textwrap: a small", "library for wrap-", "ping text."]
+
+    assert wrap_with(
+        "Oxidation is the loss of electrons.",
+        Options.new(8u64).with_word_splitter(WordSplitter.EnUsHyphenation),
+    ) == ["Oxida-", "tion is", "the loss", "of elec-", "trons."]
+
+    assert wrap("Internationalization", 10u64) == ["Internatio", "nalization"]
+    assert wrap_with("Internationalization", Options.new(10u64).with_word_splitter(WordSplitter.EnUsHyphenation)) == [
+        "Interna-", "tionaliza-", "tion",
+    ]
+
+    assert wrap("participation is the key to success", 10u64) == [
+        "participat", "ion is", "the key to", "success",
+    ]
+    assert wrap_with(
+        "participation is the key to success",
+        Options.new(10u64).with_word_splitter(WordSplitter.EnUsHyphenation),
+    ) == ["partici-", "pation is", "the key to", "success"]
+
+    assert wrap_with(
+        "garbage   collection",
+        Options.new(15u64).with_word_splitter(WordSplitter.EnUsHyphenation),
+    ) == ["garbage   col-", "lection"]
+
+    assert wrap_with("over-caffinated", Options.new(8u64).with_break_words(false)) == [
+        "over-", "caffinated",
+    ]
+    assert wrap_with(
+        "over-caffinated",
+        Options.new(8u64).with_break_words(false).with_word_splitter(WordSplitter.EnUsHyphenation),
+    ) == ["over-", "caffi-", "nated"]
+}
+
+test "wrap_into appends into caller buffer" {
+    let lines: Vec<str> = ["header:"]
+    wrap_into("foo bar baz", Options.new(5u64), mut lines)
+    assert lines == ["header:", "foo", "bar", "baz"]
+}
+
+// --- fill() & fill_inplace() Tests (fill.rs) ---
+
+test "fill handles line breaks, NBSP, non-breaking hyphen, CRLF, and unicode boundaries" {
+    assert fill("foo bar baz", 10u64) == "foo bar\nbaz"
+    let _ = fill("\u{1b}!Ͽ", 10u64)
+    assert fill_with("foo\u{00A0}bar\u{00A0}baz", Options.new(5u64).with_break_words(false)) == "foo\u{00A0}bar\u{00A0}baz"
+    assert fill_with("foo\u{2011}bar\u{2011}baz", Options.new(5u64).with_break_words(false)) == "foo\u{2011}bar\u{2011}baz"
+
+    assert fill("  ", 80u64) == ""
+    assert fill("  \n  ", 80u64) == "\n"
+    assert fill("  \n \n  \n ", 80u64) == "\n\n\n"
+    assert fill("", 80u64) == ""
+    assert fill("\n", 80u64) == "\n"
+    assert fill("\n\n\n", 80u64) == "\n\n\n"
+    assert fill("test\n", 80u64) == "test\n"
+    assert fill("test\n\na\n\n", 80u64) == "test\n\na\n\n"
+
+    assert fill_with("1 3 5 7\n1 3 5 7", Options.new(7u64).with_wrap_algorithm(WrapAlgorithm.FirstFit)) == "1 3 5 7\n1 3 5 7"
+    assert fill_with("1 3 5 7\n1 3 5 7", Options.new(5u64).with_wrap_algorithm(WrapAlgorithm.FirstFit)) == "1 3 5\n7\n1 3 5\n7"
+    assert fill("ab\ncdefghijkl", 5u64) == "ab\ncdefg\nhijkl"
+    assert fill("abcdefgh\nijkl", 5u64) == "abcde\nfgh\nijkl"
+    assert fill_with("foo\nbar", Options.new(2u64).with_break_words(false)) == "foo\nbar"
+    assert fill_with("foo bar baz", Options.new(5u64).with_line_ending(LineEnding.CRLF)) == "foo\r\nbar\r\nbaz"
+}
+
+test "fill_inplace matches all upstream fill.rs cases" {
+    let t0: str = ""
+    fill_inplace(mut t0, 80u64)
+    assert t0 == ""
+
+    let t1: str = "foo bar baz"
+    fill_inplace(mut t1, 10u64)
+    assert t1 == "foo bar\nbaz"
+
+    let t2: str = "Some text to wrap over multiple lines"
+    fill_inplace(mut t2, 12u64)
+    assert t2 == "Some text to\nwrap over\nmultiple\nlines"
+
+    let t3: str = "Internationalization is hard"
+    fill_inplace(mut t3, 10u64)
+    assert t3 == "Internationalization\nis hard"
+
+    let t4: str = "A well-chosen example"
+    fill_inplace(mut t4, 10u64)
+    assert t4 == "A\nwell-chosen\nexample"
+
+    let t5: str = "foo bar\n\nbaz\n\n\n"
+    fill_inplace(mut t5, 10u64)
+    assert t5 == "foo bar\n\nbaz\n\n\n"
+
+    let t6: str = "1 3 5\n1 3 5 7 9\n1 3 5 7 9 1 3"
+    fill_inplace(mut t6, 10u64)
+    assert t6 == "1 3 5\n1 3 5 7 9\n1 3 5 7 9\n1 3"
+
+    let t7: str = "  foo bar baz"
+    fill_inplace(mut t7, 10u64)
+    assert t7 == "  foo bar\nbaz"
+
+    let t8: str = "foo bar baz  "
+    fill_inplace(mut t8, 10u64)
+    assert t8 == "foo bar\nbaz  "
+
+    let t9: str = "foo  bar    baz"
+    fill_inplace(mut t9, 10u64)
+    assert t9 == "foo  bar   \nbaz"
+}
+
+// --- indent() & dedent() Tests (indentation.rs & tests/indent.rs) ---
+
+test "indent and dedent match all upstream unit and Python stdlib tests" {
+    assert indent("\n", "  ") == "\n"
+    assert indent("  foo\nbar\n  baz\n", "// ") == "//   foo\n// bar\n//   baz\n"
+    assert indent("  foo\nbar\n\n  baz", "// ") == "//   foo\n// bar\n//\n//   baz"
+    assert indent("First line.\n\n\nSecond line.\n", "  ") == "  First line.\n\n\n  Second line.\n"
+    assert indent("foo = 123\n\nprint(foo)\n", "# ") == "# foo = 123\n#\n# print(foo)\n"
+    assert indent(" \t  Foo   ", "->") == "-> \t  Foo   "
+
+    assert dedent("") == ""
+    assert dedent("    foo\n  bar\n    baz") == "  foo\nbar\n  baz"
+    assert dedent("    foo\n  bar\n   \n    baz") == "  foo\nbar\n\n  baz"
+    assert dedent("      foo\n\n        bar\n          foo\n          bar\n          baz") == "foo\n\n  bar\n    foo\n    bar\n    baz"
+    assert dedent("      foo\n \n        bar\n          foo\n          bar\n          baz") == "foo\n\n  bar\n    foo\n    bar\n    baz"
+    assert dedent("\tfoo\n  bar") == "\tfoo\n  bar"
+    assert dedent("\t\tfoo\n\t\t\tbar") == "foo\n\tbar"
+    assert dedent("\t  \tfoo\n\t  \t\tbar") == "foo\n\tbar"
+    assert dedent("\t  \tfoo\n\t    \tbar") == "\tfoo\n  \tbar"
+    assert dedent("  foo\n    bar") == "foo\n  bar"
+
+    // Python stdlib tests/indent.rs roundtrips & Windows CRLF cases
+    let rt_cases: [str; 3] = [
+        "Hi.\nThis is a test.\nTesting.",
+        "Hi.\nThis is a test.\n\nTesting.",
+        "\nHi.\nThis is a test.\nTesting.\n",
+    ]
+    for i in 0u64..rt_cases.len() {
+        let s: str = rt_cases[i]
+        assert indent(s, "") == s
+        assert dedent(indent(s, "    ")) == s
+        assert dedent(indent(s, "\t\t")) == s
+        assert dedent(indent(s, " \t  \t ")) == s
+    }
+    assert indent(rt_cases[0u64], "  ") == "  Hi.\n  This is a test.\n  Testing."
+    assert indent(rt_cases[1u64], "  ") == "  Hi.\n  This is a test.\n\n  Testing."
+    assert indent(rt_cases[2u64], "  ") == "\n  Hi.\n  This is a test.\n  Testing.\n"
+
+    let win1: str = "Hi.\r\nThis is a test.\r\nTesting."
+    let win2: str = "Hi.\r\nThis is a test.\n\r\nTesting.\r\n\n"
+    assert indent(win1, "") == win1
+    assert indent(win2, "") == win2
+    assert indent(win1, "  ") == "  Hi.\r\n  This is a test.\r\n  Testing."
+    assert indent(win2, "  ") == "  Hi.\r\n  This is a test.\n\r\n  Testing.\r\n\n"
+}
+
+// --- unfill() & refill() Tests (refill.rs) ---
+
+test "unfill matches all upstream refill.rs tests including issue 466" {
+    let (t1, o1) = unfill("foo\nbar")
+    assert t1 == "foo bar" && o1.width == 3u64 && o1.line_ending == LineEnding.LF
+
+    let (t2, o2) = unfill("foo bar")
+    assert t2 == "foo bar" && o2.width == 7u64 && o2.line_ending == LineEnding.LF
+
+    let (t3, o3) = unfill("foo\r\nbar")
+    assert t3 == "foo bar" && o3.width == 3u64 && o3.line_ending == LineEnding.CRLF
+
+    let (t4, o4) = unfill("foo\r\nbar\nbaz")
+    assert t4 == "foo bar baz" && o4.width == 3u64 && o4.line_ending == LineEnding.LF
+
+    let (t5, o5) = unfill("foo\n*\n/")
+    assert t5 == "foo * /" && o5.width == 3u64 && o5.line_ending == LineEnding.LF
+
+    let (t6, o6) = unfill("foo\nbar\n\n\n")
+    assert t6 == "foo bar\n" && o6.width == 3u64
+
+    let (t7, o7) = unfill("foo\r\nbar\n\r\n\n")
+    assert t7 == "foo bar\n" && o7.width == 3u64 && o7.line_ending == LineEnding.LF
+
+    let (t8, o8) = unfill("foo bar\r\n")
+    assert t8 == "foo bar\r\n" && o8.width == 7u64 && o8.line_ending == LineEnding.CRLF
+
+    let (t9, o9) = unfill("  foo\nbar\nbaz")
+    assert t9 == "foo bar baz" && o9.width == 5u64 && o9.initial_indent == "  "
+
+    let (t10, o10) = unfill("  foo\n    bar\n  baz")
+    assert t10 == "foo   bar baz" && o10.width == 7u64 && o10.initial_indent == "  " && o10.subsequent_indent == "  "
+
+    let (t11, o11) = unfill("* foo\n  bar\n  baz")
+    assert t11 == "foo bar baz" && o11.width == 5u64 && o11.initial_indent == "* " && o11.subsequent_indent == "  "
+
+    let (t12, o12) = unfill("    // foo bar\n    // baz\n    // quux")
+    assert t12 == "foo bar baz quux" && o12.width == 14u64 && o12.initial_indent == "    // " && o12.subsequent_indent == "    // "
+
+    let (t13, o13) = unfill("> foo\n> bar\n> baz")
+    assert t13 == "foo bar baz" && o13.width == 5u64 && o13.initial_indent == "> " && o13.subsequent_indent == "> "
+
+    // Issue 466
+    let (t14, o14) = unfill("######\nfoo")
+    assert t14 == " foo" && o14.width == 6u64 && o14.initial_indent == "######" && o14.subsequent_indent == ""
+
+    let (t15, o15) = unfill("foo\n##\n\n\r")
+    assert t15 == "foo ## \r" && o15.width == 3u64 && o15.initial_indent == "" && o15.subsequent_indent == ""
+
+    let (t16, _) = unfill("foo   bar")
+    assert t16 == "foo   bar"
+}
+
+test "refill preserves prefixes, converts line endings, and reshapes quotes/bullets" {
+    let quote: str = "> Memory\n> safety without garbage\n> collection.\n"
+    assert refill(quote, 20u64) == "> Memory safety\n> without garbage\n> collection.\n"
+    assert refill(quote, 40u64) == "> Memory safety without garbage\n> collection.\n"
+    assert refill(quote, 60u64) == "> Memory safety without garbage collection.\n"
+
+    let bullet: str = "- This is my\n  list item.\n"
+    assert refill(bullet, 20u64) == "- This is my list\n  item.\n"
+
+    assert refill_with("foo\nbar\n", Options.new(5u64).with_line_ending(LineEnding.CRLF)) == "foo\r\nbar\r\n"
+    assert refill_with("foo\r\nbar\r\n", Options.new(5u64).with_line_ending(LineEnding.LF)) == "foo\nbar\n"
+    assert refill_with("foo\r\nbar\n", Options.new(5u64).with_line_ending(LineEnding.CRLF)) == "foo\r\nbar\r\n"
+    assert refill("foo bar baz", 5u64) == "foo\nbar\nbaz"
+    assert refill_with("This is a little example.", Options.new(15u64).with_line_ending(LineEnding.CRLF)) == "This is a\r\nlittle example."
+}
+
+// --- wrap_columns() Tests (columns.rs) ---
+
+test "wrap_columns matches all upstream columns.rs tests including emojis and overflow saturation" {
+    assert wrap_columns("", 1u64, 10u64, "| ", "", " |") == ["|        |"]
+    assert wrap_columns("Foo", 3u64, 30u64, "| ", " | ", " |") == ["| Foo    |        |          |"]
+
+    assert wrap_columns("Foo Bar Baz Quux", 4u64, 21u64, "|", "|", "|") == ["|Foo |Bar |Baz |Quux|"]
+    assert wrap_columns("Foo Bar Baz Quux", 4u64, 24u64, "|", "|", "|") == ["|Foo |Bar |Baz |Quux   |"]
+    assert wrap_columns("Foo Bar Baz Quux", 4u64, 25u64, "|", "|", "|") == ["|Foo  |Bar  |Baz  |Quux |"]
+
+    let sample: str = "This is an example text, which is wrapped into three columns. Notice how the final column can be shorter than the others."
+    assert wrap_columns(sample, 3u64, 50u64, "| ", " | ", " |") == [
+        "| This is       | into three    | column can be  |",
+        "| an example    | columns.      | shorter than   |",
+        "| text, which   | Notice how    | the others.    |",
+        "| is wrapped    | the final     |                |",
+    ]
+    assert wrap_columns_with(sample, 3u64, Options.new(50u64).with_wrap_algorithm(WrapAlgorithm.FirstFit), "| ", " | ", " |") == [
+        "| This is an    | three         | column can be  |",
+        "| example text, | columns.      | shorter than   |",
+        "| which is      | Notice how    | the others.    |",
+        "| wrapped into  | the final     |                |",
+    ]
+
+    assert wrap_columns("Words and a few emojis 😍 wrapped in ⓶ columns", 2u64, 30u64, "✨ ", " ⚽ ", " 👀") == [
+        "✨ Words      ⚽ wrapped in 👀",
+        "✨ and a few  ⚽ ⓶ columns  👀",
+        "✨ emojis 😍  ⚽            👀",
+    ]
+    assert wrap_columns_with(
+        "Words and a few emojis 😍 wrapped in ⓶ columns",
+        2u64,
+        Options.new(30u64).with_wrap_algorithm(WrapAlgorithm.FirstFit),
+        "✨ ",
+        " ⚽ ",
+        " 👀",
+    ) == [
+        "✨ Words and  ⚽ wrapped in 👀",
+        "✨ a few      ⚽ ⓶ columns  👀",
+        "✨ emojis 😍  ⚽            👀",
+    ]
+
+    assert wrap_columns("xyz", 2u64, 10u64, "----> ", " !!! ", " <----") == [
+        "----> x !!! z <----",
+        "----> y !!!   <----",
+    ]
+
+    assert wrap_columns_with("Hello supercalifragilistic", 2u64, Options.new(16u64).with_break_words(false), "|", "|", "|") == [
+        "|Hello |supercalifragilistic |",
+    ]
+    assert wrap_columns("\u{4f60}\u{597d}", 2u64, 2u64, "", "", "") == ["\u{4f60}\u{597d}"]
+
+    assert columns_inner_width(21u64, 4u64, "|", "|", "|") == 16u64
+    assert columns_inner_width(80u64, std.u64.MAX / 2u64 + 2u64, "", "xx", "") == 0u64
+}

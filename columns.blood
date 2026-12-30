@@ -1,0 +1,85 @@
+/// Multi-column terminal/TUI text wrapping (`wrap_columns`, `wrap_columns_with`).
+namespace textwrap
+
+/// Appends `count` ASCII space characters to `out`.
+priv fn push_spaces(mut out: str, count: u64) {
+    for _ in 0u64..count {
+        out.push_byte(32u8)
+    }
+}
+
+/// Computes the combined inner column width remaining after subtracting `left_gap`, `right_gap`,
+/// and `columns - 1` copies of `middle_gap`, saturating safely on overflow.
+pub fn columns_inner_width(
+    width: u64,
+    columns: u64,
+    left_gap: str,
+    middle_gap: str,
+    right_gap: str,
+) -> u64 requires columns > 0u64 {
+    let mid_total: u64 = display_width(middle_gap).checked_mul(columns - 1u64) ?? std.u64.MAX
+    let w1: u64 = sat_sub(width, display_width(left_gap))
+    let w2: u64 = sat_sub(w1, display_width(right_gap))
+    sat_sub(w2, mid_total)
+}
+
+/// Wraps `text` into `columns` side-by-side columns fitting within `options.width`, framed by
+/// `left_gap`, `middle_gap`, and `right_gap`.
+///
+/// Exact parity with `mgeisler/textwrap::wrap_columns`.
+pub fn wrap_columns_with(
+    text: str,
+    columns: u64,
+    options: Options,
+    left_gap: str,
+    middle_gap: str,
+    right_gap: str,
+) -> Vec<str> requires columns > 0u64 {
+    let inner: u64 = columns_inner_width(options.width, columns, left_gap, middle_gap, right_gap)
+    let div_w: u64 = inner / columns
+    let column_width: u64 = if div_w > 1u64 { div_w } else { 1u64 }
+    let last_pad: u64 = inner % column_width
+
+    let col_opts: Options = options.with_width(column_width)
+    let wrapped_lines: Vec<str> = wrap_with(text, col_opts)
+    let total_wrapped: u64 = wrapped_lines.len()
+    let extra: u64 = if total_wrapped % columns > 0u64 { 1u64 } else { 0u64 }
+    let lines_per_column: u64 = total_wrapped / columns + extra
+
+    let out: Vec<str> = Vec.with_capacity<str>(lines_per_column)
+    for line_no in 0u64..lines_per_column {
+        let row: str = std.text.with_capacity(options.width)
+        row.push(left_gap)
+        for col_no in 0u64..columns {
+            let idx: u64 = line_no + col_no * lines_per_column
+            if idx < total_wrapped {
+                let cell: view str = wrapped_lines[idx]
+                row.push(cell)
+                let pad: u64 = sat_sub(column_width, display_width(cell))
+                push_spaces(mut row, pad)
+            } else {
+                push_spaces(mut row, column_width)
+            }
+            if col_no + 1u64 == columns {
+                push_spaces(mut row, last_pad)
+            } else {
+                row.push(middle_gap)
+            }
+        }
+        row.push(right_gap)
+        out.push(move row)
+    }
+    out
+}
+
+/// Wraps `text` into `columns` columns within `total_width` using default `Options`.
+pub fn wrap_columns(
+    text: str,
+    columns: u64,
+    total_width: u64,
+    left_gap: str,
+    middle_gap: str,
+    right_gap: str,
+) -> Vec<str> requires columns > 0u64 {
+    wrap_columns_with(text, columns, Options.new(total_width), left_gap, middle_gap, right_gap)
+}

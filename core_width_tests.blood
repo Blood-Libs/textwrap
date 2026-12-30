@@ -1,0 +1,287 @@
+/// Unit and conformance tests for `width.blood`, `word_separators.blood`, and `word_splitters.blood`.
+/// Ports suites from `mgeisler/textwrap` (`src/core.rs`, `src/word_separators.rs`, `src/word_splitters.rs`).
+namespace textwrap
+
+/// Helper converting zero-copy `Word` spans into owned `(word, whitespace, penalty)` strings for assertions.
+priv fn words_as_full_strs(line: str, words: [Word]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(words.len())
+    for i in 0u64..words.len() {
+        let w: Word = words[i]
+        out.push(line[w.start..w.end + w.whitespace_len].clone())
+    }
+    out
+}
+
+priv fn custom_space_splitter(line: str) -> Vec<WordSpan> {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let out: Vec<WordSpan> = Vec.new<WordSpan>()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if b[i] == 32u8 {
+            out.push(WordSpan { start, end: i + 1u64 })
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        out.push(WordSpan { start, end: n })
+    }
+    out
+}
+
+priv fn split_at_underscore(word: str) -> Vec<u64> {
+    let b: [u8] = word
+    let out: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..b.len() {
+        if b[i] == 95u8 {
+            out.push(i + 1u64)
+        }
+    }
+    out
+}
+
+priv fn fixed_split_at_3(_word: str) -> Vec<u64> {
+    [3u64]
+}
+
+// --- Display Width & ANSI Escape Tests (core.rs) ---
+
+test "skip_ansi_escape_sequence works on CSI, OSC 8 (ST & BEL), and non-ANSI" {
+    let blue: str = "\u{1b}[34mHello\u{1b}[0m"
+    let after: u64 = skip_ansi_escape_sequence(blue, 0u64)
+    assert after == 5u64
+    assert blue[after..after + 5u64] == "Hello"
+
+    let link_st: str = "\u{1b}]8;;http://example.com\u{1b}\\This is a link\u{1b}]8;;\u{1b}\\"
+    let after_link: u64 = skip_ansi_escape_sequence(link_st, 0u64)
+    assert link_st[after_link..after_link + 4u64] == "This"
+
+    let link_bel: str = "\u{1b}]8;;http://example.com\u{07}Click\u{1b}]8;;\u{07}"
+    let after_bel: u64 = skip_ansi_escape_sequence(link_bel, 0u64)
+    assert link_bel[after_bel..after_bel + 5u64] == "Click"
+
+    assert skip_ansi_escape_sequence("plain", 0u64) == 0u64
+}
+
+test "display_width handles ASCII, accented UTF-8, CSI colors, and OSC 8 hyperlinks" {
+    assert "Café Plain".len() == 11u64
+    assert display_width("Café Plain") == 10u64
+    assert display_width("\u{1b}[31mCafé Rouge\u{1b}[0m") == 10u64
+    assert display_width("\u{1b}]8;;http://example.com\u{1b}\\This is a link\u{1b}]8;;\u{1b}\\") == 14u64
+    assert display_width("\u{1b}]8;;https://blood-lang.org\u{07}Blood\u{1b}]8;;\u{07}") == 5u64
+}
+
+test "display_width handles combining marks, CJK, Hangul, Fullwidth, and Emojis" {
+    assert display_width("Cafe Plain") == 10u64
+    assert display_width("Cafe\u{0301} Plain") == 10u64
+    assert display_width("😂😭🥺🤣✨😍🙏🥰😊🔥") == 20u64
+    assert display_width("你好") == 4u64
+    assert display_width("안녕하세요") == 10u64
+    assert display_width("Ｈｅｌｌｏ") == 10u64
+    assert display_width("⁉") == 1u64
+    assert display_width("⁉\u{fe0f}") == 1u64
+    assert display_width("👨‍🦰") == 4u64
+    assert display_width("⓶") == 1u64
+    assert display_width("👉👉") == 4u64
+    assert display_width("✨ ") == 3u64
+    assert display_width(" ⚽ ") == 4u64
+    assert display_width(" 👀") == 3u64
+}
+
+test "display_width handles ESC followed by multi-byte UTF-8 safely (issue 390)" {
+    let s: str = "\u{1b}!Ͽ"
+    assert display_width(s) == 1u64
+    let s2: str = "\u{1b}Ͽa"
+    assert display_width(s2) == 1u64
+}
+
+test "Word.from_str and break_apart preserve zero-copy spans and ANSI codes" {
+    let line: str = "Hello!  "
+    let w: Word = Word.from_str(line)
+    assert w.word_view(line) == "Hello!"
+    assert w.whitespace_view(line) == "  "
+    assert w.width == 6u64
+    assert w.whitespace_width == 2u64
+    assert w.penalty_width == 0u64
+
+    let broken: Vec<Word> = break_words(line, [w], 3u64)
+    assert broken.len() == 2u64
+    assert broken[0u64].word_view(line) == "Hel"
+    assert broken[0u64].whitespace_view(line) == ""
+    assert broken[1u64].word_view(line) == "lo!"
+    assert broken[1u64].whitespace_view(line) == "  "
+
+    let colored: str = "\u{1b}[32mHelloWorld\u{1b}[0m"
+    let cw: Word = Word.from_str(colored)
+    assert cw.width == 10u64
+    let cbroken: Vec<Word> = break_words(colored, [cw], 5u64)
+    assert cbroken.len() == 2u64
+    assert cbroken[0u64].word_view(colored) == "\u{1b}[32mHello"
+    assert cbroken[1u64].word_view(colored) == "World\u{1b}[0m"
+}
+
+// --- WordSeparator Tests (word_separators.rs) ---
+
+test "WordSeparator equality matches upstream semantics" {
+    assert WordSeparator.AsciiSpace == WordSeparator.AsciiSpace
+    assert WordSeparator.UnicodeBreakProperties == WordSeparator.UnicodeBreakProperties
+    assert WordSeparator.AsciiSpace != WordSeparator.UnicodeBreakProperties
+    assert WordSeparator.new() == WordSeparator.UnicodeBreakProperties
+    assert WordSeparator.Custom(custom_space_splitter) != WordSeparator.Custom(custom_space_splitter)
+}
+
+test "WordSeparator AsciiSpace and UnicodeBreakProperties basic cases" {
+    let cases: [(str, Vec<str>, Vec<str>)] = [
+        ("", [], []),
+        ("foo", ["foo"], ["foo"]),
+        ("foo bar", ["foo ", "bar"], ["foo ", "bar"]),
+        ("x y z", ["x ", "y ", "z"], ["x ", "y ", "z"]),
+        (" ", [" "], [" "]),
+        ("    ", ["    "], ["    "]),
+        ("foo   bar", ["foo   ", "bar"], ["foo   ", "bar"]),
+        ("foo   ", ["foo   "], ["foo   "]),
+        ("   foo", ["   ", "foo"], ["   ", "foo"]),
+        ("\u{1f920}", ["\u{1f920}"], ["\u{1f920}"]),
+        ("foo-bar", ["foo-bar"], ["foo-bar"]),
+        ("foo- bar", ["foo- ", "bar"], ["foo- ", "bar"]),
+        ("foo - bar", ["foo ", "- ", "bar"], ["foo ", "- ", "bar"]),
+        ("foo -bar", ["foo ", "-bar"], ["foo ", "-bar"]),
+        ("foo\nbar", ["foo\nbar"], ["foo\n", "bar"]),
+        ("foo\tbar", ["foo\tbar"], ["foo\t", "bar"]),
+        ("foo\u{00A0}bar", ["foo\u{00A0}bar"], ["foo\u{00A0}bar"]),
+    ]
+    for i in 0u64..cases.len() {
+        let line: str = cases[i].0
+        let aw: Vec<Word> = WordSeparator.AsciiSpace.find_words(line)
+        let uw: Vec<Word> = WordSeparator.UnicodeBreakProperties.find_words(line)
+        assert words_as_full_strs(line, aw.view_of()) == cases[i].1
+        assert words_as_full_strs(line, uw.view_of()) == cases[i].2
+    }
+}
+
+test "WordSeparator UnicodeBreakProperties handles UAX 14 CJK, emojis, joiners, slashes, and punctuation" {
+    let s1: str = "Emojis: 😂😍"
+    assert words_as_full_strs(s1, WordSeparator.UnicodeBreakProperties.find_words(s1).view_of()) == [
+        "Emojis: ", "😂", "😍",
+    ]
+
+    let s2: str = "CJK: 你好"
+    assert words_as_full_strs(s2, WordSeparator.UnicodeBreakProperties.find_words(s2).view_of()) == [
+        "CJK: ", "你", "好",
+    ]
+
+    let s3: str = "Emojis: 😂\u{2060}😍"
+    assert words_as_full_strs(s3, WordSeparator.UnicodeBreakProperties.find_words(s3).view_of()) == [
+        "Emojis: ", "😂\u{2060}😍",
+    ]
+
+    let s4: str = "[ foo ] bar !"
+    assert words_as_full_strs(s4, WordSeparator.UnicodeBreakProperties.find_words(s4).view_of()) == [
+        "[ foo ] ", "bar !",
+    ]
+
+    let s5: str = "foo\u{202F}bar\u{FEFF}baz\u{2011}qux"
+    assert words_as_full_strs(s5, WordSeparator.UnicodeBreakProperties.find_words(s5).view_of()) == [s5]
+
+    let s6: str = "alpha/beta"
+    assert words_as_full_strs(s6, WordSeparator.UnicodeBreakProperties.find_words(s6).view_of()) == [
+        "alpha/", "beta",
+    ]
+
+    let s7: str = "1/2"
+    assert words_as_full_strs(s7, WordSeparator.UnicodeBreakProperties.find_words(s7).view_of()) == ["1/2"]
+
+    let thai: str = "ภาษาไทย"
+    assert words_as_full_strs(thai, WordSeparator.UnicodeBreakProperties.find_words(thai).view_of()) == [thai]
+}
+
+test "WordSeparator preserves ANSI color codes between and inside words" {
+    let green_hello: str = "\u{1b}[32mHello\u{1b}[0m "
+    let blue_world: str = "\u{1b}[34mWorld!\u{1b}[0m"
+    let combined: str = "${green_hello}${blue_world}"
+    assert words_as_full_strs(combined, WordSeparator.AsciiSpace.find_words(combined).view_of()) == [
+        green_hello.clone(), blue_world.clone(),
+    ]
+    assert words_as_full_strs(combined, WordSeparator.UnicodeBreakProperties.find_words(combined).view_of()) == [
+        green_hello, blue_world,
+    ]
+
+    let inside: str = "foo\u{1b}[0m\u{1b}[32mbar\u{1b}[0mbaz"
+    assert words_as_full_strs(inside, WordSeparator.AsciiSpace.find_words(inside).view_of()) == [inside.clone()]
+    assert words_as_full_strs(inside, WordSeparator.UnicodeBreakProperties.find_words(inside).view_of()) == [inside]
+}
+
+test "WordSeparator Custom hook splits words cleanly" {
+    let sep: WordSeparator = WordSeparator.Custom(custom_space_splitter)
+    let line: str = "a  b"
+    let words: Vec<Word> = sep.find_words(line)
+    assert words_as_full_strs(line, words.view_of()) == ["a ", " ", "b"]
+}
+
+// --- WordSplitter Tests (word_splitters.rs) ---
+
+test "WordSplitter split_points and equality" {
+    assert WordSplitter.NoHyphenation == WordSplitter.NoHyphenation
+    assert WordSplitter.HyphenSplitter == WordSplitter.HyphenSplitter
+    assert WordSplitter.EnUsHyphenation == WordSplitter.EnUsHyphenation
+    assert WordSplitter.NoHyphenation != WordSplitter.HyphenSplitter
+    assert WordSplitter.Custom(split_at_underscore) != WordSplitter.Custom(split_at_underscore)
+
+    assert WordSplitter.NoHyphenation.split_points("cannot-be-split") == []
+    assert WordSplitter.HyphenSplitter.split_points("can-be-split") == [4u64, 7u64]
+    assert WordSplitter.HyphenSplitter.split_points("--foo-bar") == [6u64]
+    assert WordSplitter.HyphenSplitter.split_points("foo--bar") == []
+    assert WordSplitter.HyphenSplitter.split_points("foo(-)bar") == []
+    assert WordSplitter.HyphenSplitter.split_points("foobar-") == []
+    assert WordSplitter.HyphenSplitter.split_points("Na2-CH4") == [4u64]
+    assert WordSplitter.Custom(split_at_underscore).split_points("a_long_identifier") == [2u64, 7u64]
+}
+
+test "split_words handles empty, single, hyphenated, and custom penalty splits" {
+    assert split_words("", [], WordSplitter.HyphenSplitter).is_empty()
+
+    let ws_line: str = "   "
+    let ws_words: Vec<Word> = split_words(ws_line, [Word.from_str(ws_line)], WordSplitter.HyphenSplitter)
+    assert ws_words == [Word.from_str(ws_line)]
+
+    let single: str = "foobar"
+    assert split_words(single, [Word.from_str(single)], WordSplitter.HyphenSplitter) == [Word.from_str(single)]
+
+    let hy: str = "foo-bar"
+    let hy_split: Vec<Word> = split_words(hy, [Word.from_str(hy)], WordSplitter.HyphenSplitter)
+    assert hy_split.len() == 2u64
+    assert hy_split[0u64].word_view(hy) == "foo-"
+    assert hy_split[0u64].penalty_len == 0u64
+    assert hy_split[1u64].word_view(hy) == "bar"
+
+    assert split_words(hy, [Word.from_str(hy)], WordSplitter.NoHyphenation) == [Word.from_str(hy)]
+
+    let pen_split: Vec<Word> = split_words(single, [Word.from_str(single)], WordSplitter.Custom(fixed_split_at_3))
+    assert pen_split.len() == 2u64
+    assert pen_split[0u64].word_view(single) == "foo"
+    assert pen_split[0u64].width == 3u64
+    assert pen_split[0u64].penalty_len == 1u64
+    assert pen_split[0u64].penalty_width == 1u64
+    assert pen_split[0u64].penalty_str() == "-"
+    assert pen_split[1u64].word_view(single) == "bar"
+    assert pen_split[1u64].penalty_len == 0u64
+
+    let already_hy: str = "fo-bar"
+    let already_split: Vec<Word> = split_words(already_hy, [Word.from_str(already_hy)], WordSplitter.Custom(fixed_split_at_3))
+    assert already_split.len() == 2u64
+    assert already_split[0u64].word_view(already_hy) == "fo-"
+    assert already_split[0u64].penalty_len == 0u64
+    assert already_split[1u64].word_view(already_hy) == "bar"
+}
+
+test "WordSplitter EnUsHyphenation produces authentic Liang/TeX hyphenation points" {
+    assert WordSplitter.EnUsHyphenation.split_points("wrapping").contains(4u64)
+    assert WordSplitter.EnUsHyphenation.split_points("Internationalization").contains(7u64)
+    assert WordSplitter.EnUsHyphenation.split_points("Internationalization").contains(16u64)
+    assert WordSplitter.EnUsHyphenation.split_points("participation").contains(7u64)
+    assert WordSplitter.EnUsHyphenation.split_points("Oxidation").contains(5u64)
+    assert WordSplitter.EnUsHyphenation.split_points("electrons.").contains(4u64)
+    assert WordSplitter.EnUsHyphenation.split_points("collection").contains(3u64)
+    assert WordSplitter.EnUsHyphenation.split_points("over-caffinated").contains(5u64)
+    assert WordSplitter.EnUsHyphenation.split_points("over-caffinated").contains(10u64)
+}

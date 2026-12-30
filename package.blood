@@ -1,0 +1,12 @@
+/// Pure Blood word wrapping, indentation, and paragraph reflow library (`textwrap`).
+/// Features Knuth-Plass / SMAWK linear-time optimal-fit wrapping, greedy first-fit with zero-alloc
+/// ASCII fast path, Unicode display width with ANSI CSI & OSC 8 preservation, UAX #14 line
+/// breaking, and embedded TeX/Liang English-US hyphenation.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, 100% freestanding
+/// `wasm32-unknown-unknown` compatible.
+Package {
+    name: "textwrap"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
