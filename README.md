@@ -1,5 +1,9 @@
 # `textwrap` (Pure Blood `v0.0.26`)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/textwrap@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Word wrapping, Knuth-Plass / SMAWK linear-time optimal-fit line breaking, Unicode/ANSI display
 width calculation, UAX #14 line breaking, Liang/TeX English-US hyphenation, indentation,
 paragraph refilling, and multi-column formatting — written in **100% pure Blood `v0.0.26`**.
@@ -132,6 +136,27 @@ pub fn example_unicode_ansi_hyphen() {
 - `termwidth()` is intentionally not included in the pure `caps: []` core; callers on host platforms should query terminal width via their TTY layer and pass it to `Options.new(width)`.
 - `WordSplitter.EnUsHyphenation` embeds a compact curated TeX `hyph-en-us` pattern table (~240 patterns) rather than the full ~4,400-pattern `hyph-en-us.tex` dictionary. For full dictionaries or additional languages, use `liang_hyphenate(word, patterns, left_min, right_min)` or `WordSplitter.Custom`.
 - `WordSeparator.UnicodeBreakProperties` implements the essential UAX #14 rules (matching `mgeisler/textwrap` default non-complex scripts) without dictionary-based segmentation for Thai, Lao, Khmer, or Myanmar.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against upstream Rust crate using identical fixtures, identical FNV-1a 64-bit output checksums (`16660216949536491743`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 43-textwrap Benchmark Workload (OptimalFit SMAWK + FirstFit + Unicode/ANSI Width + Dedent/Indent)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 1.366 ms/call | 1.998 ms/call | **Blood 1.46× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1920 KiB | 2112 KiB | -9% |
+| **Native ELF binary** (stripped release) | 215.4 KiB | 344.7 KiB | -38% |
+| **Release build time** (cold) | 1.8s | 2.4s | 1.3× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 3.006 ms/call | 2.757 ms/call | Rust 1.09× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 71.8 KiB / **28.6 KiB** | 70.4 KiB / 28.0 KiB | +2% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 51.0 KiB / **23.7 KiB** | 56.5 KiB / 25.3 KiB | -7% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=42 executed=42 passed=42 failed=0 skipped=0 refused=0` (0.81s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.46× faster natively** (`1.366 ms` vs `1.998 ms`) and Rust leads **1.09×** in WASM32 (-7% `Oz` gz), with `0 unsafe`, `caps: []`, -38% native ELF, and -9% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
