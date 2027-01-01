@@ -27,3 +27,6 @@
 - `word_separators.blood` (523 LOC, 2 pub fn, 1 pub types)
 - `word_splitters.blood` (328 LOC, 2 pub fn, 1 pub types)
 - `wrap_algorithms.blood` (647 LOC, 3 pub fn, 3 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
