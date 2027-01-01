@@ -1,0 +1,29 @@
+# textwrap (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Knuth-Plass optimal-fit and greedy Unicode-aware word wrapping, ANSI-preserving wrap, indent/dedent/refill, and hyphenation
+
+- Version: v0.1.0
+- Package name: textwrap
+- Install: `blood pkg add github:Blood-Libs/textwrap@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Text, Search & Unicode
+- Repository: https://github.com/Blood-Libs/textwrap
+- Docs: https://blood-libs.github.io/textwrap/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 1.366 ms vs Rust 1.998 ms (1.46x Rust/Blood)
+- WASM32: Blood 3.006 ms vs Rust 2.757 ms
+- Native ELF: Blood 215.4 KiB vs Rust 344.7 KiB (-38%)
+- Peak RSS: Blood 1920 KiB vs Rust 2112 KiB (-9%)
+
+## Modules (8 source files, 4371 LOC, 27 pub fn)
+- `columns.blood` (85 LOC, 3 pub fn, 0 pub types)
+- `indentation.blood` (153 LOC, 2 pub fn, 0 pub types)
+- `lib.blood` (473 LOC, 7 pub fn, 3 pub types)
+- `refill.blood` (126 LOC, 3 pub fn, 0 pub types)
+- `width.blood` (647 LOC, 5 pub fn, 4 pub types)
+- `word_separators.blood` (523 LOC, 2 pub fn, 1 pub types)
+- `word_splitters.blood` (328 LOC, 2 pub fn, 1 pub types)
+- `wrap_algorithms.blood` (647 LOC, 3 pub fn, 3 pub types)
